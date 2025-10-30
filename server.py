@@ -84,6 +84,48 @@ app.add_middleware(
 
 api_router = APIRouter(prefix="/api")
 
+# --- Health check route (used by frontend/monitoring) ---
+@app.get("/healthz")
+async def healthz() -> Dict[str, Any]:
+    return {"ok": True, "ts": datetime.utcnow().isoformat()}
+
+# --- Timelog: active timer placeholder ---
+@app.get("/timelogs/active")
+async def timelog_active() -> Dict[str, Any]:
+    # No active timer by default; change when you implement the feature
+    return {"active": False, "timelog": None}
+
+# --- Notifications placeholders (avoid 404s, safe default) ---
+@app.get("/notifications")
+async def notifications_list() -> Dict[str, Any]:
+    return {"items": []}
+
+@app.get("/notifications/unread-count")
+async def notifications_unread() -> Dict[str, int]:
+    return {"count": 0}
+
+# --- Dashboard stats placeholder (safe best-effort counts) ---
+@app.get("/dashboard/stats")
+async def dashboard_stats() -> Dict[str, Any]:
+    try:
+        users = await db["users"].count_documents({})
+    except Exception:
+        users = 0
+    try:
+        projects = await db["projects"].count_documents({})
+    except Exception:
+        projects = 0
+    try:
+        events = await db["calendar_events"].count_documents({})
+    except Exception:
+        events = 0
+
+    return {
+        "users": users,
+        "projects": projects,
+        "events": events,
+        "generated_at": datetime.utcnow().isoformat(),
+    }
 # WebSocket connection manager
 class ConnectionManager:
     def __init__(self):
