@@ -1666,6 +1666,13 @@ async def get_daily_reports(user_id: Optional[str] = None, current_user: User = 
             report['date'] = datetime.fromisoformat(report['date'])
         if isinstance(report.get('submitted_at'), str):
             report['submitted_at'] = datetime.fromisoformat(report['submitted_at'])
+        
+        # Add user name to each report
+        user_doc = await db.users.find_one({"id": report['user_id']}, {"_id": 0, "name": 1})
+        if user_doc:
+            report['user_name'] = user_doc.get('name', 'Unknown User')
+        else:
+            report['user_name'] = 'Unknown User'
     return reports
 
 # ============== ATTENDANCE ==============
