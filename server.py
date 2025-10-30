@@ -1,0 +1,3074 @@
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from datetime import datetime, timezone, timedelta
+from pydantic import BaseModel, Field, ConfigDict, EmailStr
+from typing import List, Optional, Dict, Any
+from pathlib import Path
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+import os
+import logging
+import uuid
+import aiofiles
+import json
+import pytz
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection with connection timeout
+mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
+# Add connection timeout and retry parameters
+try:
+    # For SRV URLs (mongodb+srv://), use directConnection=False
+    # For standard URLs (mongodb://), use directConnection=True
+    is_srv = mongo_url.startswith('mongodb+srv://')
+    client = AsyncIOMotorClient(
+        mongo_url,
+        serverSelectionTimeoutMS=10000,  # 10 second timeout for SRV lookup
+        connectTimeoutMS=10000,  # 10 second connect timeout
+        socketTimeoutMS=10000,
+        maxPoolSize=50,
+        minPoolSize=1,
+        directConnection=not is_srv,  # False for SRV URLs, True for standard URLs
+        tls=True,  # Enable TLS/SSL for encrypted connections
+        tlsAllowInvalidCertificates=False,  # Validate certificates
+        tlsAllowInvalidHostnames=False,  # Validate hostnames
+        retryWrites=True,  # Enable retryable writes
+        w='majority'  # Write concern
+    )
+    db = client[os.environ.get('DB_NAME', 'bitai')]
+except Exception as e:
+    print(f"Warning: MongoDB connection failed at startup: {e}")
+    print("The server will still start, but database operations will fail until MongoDB is connected.")
+    client = None
+    db = None
+
+# JWT Configuration
+SECRET_KEY = os.environ.get('SECRET_KEY', 'your-secret-key-change-in-production-2024')
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 1440  # 24 hours
+
+# Password hashing
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+security = HTTPBearer()
+
+# Create the main app
+app = FastAPI()
+
+# CORS configuration - Add middleware BEFORE routes
+cors_origins = os.environ.get('CORS_ORIGINS', 'http://localhost:3000,http://localhost:3001').split(',')
+if cors_origins == ['*']:
+    allow_origins = ["*"]
+else:
+    allow_origins = [origin.strip() for origin in cors_origins]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=allow_origins,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["*"],
+    max_age=3600,
+)
+
+api_router = APIRouter(prefix="/api")
+
+# WebSocket connection manager
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: Dict[str, WebSocket] = {}
+        self.user_presence: Dict[str, str] = {}  # user_id -> status (online/away/offline)
+
+    async def connect(self, websocket: WebSocket, user_id: str):
+        await websocket.accept()
+        self.active_connections[user_id] = websocket
+        self.user_presence[user_id] = "online"
+        await self.broadcast_presence(user_id, "online")
+
+    def disconnect(self, user_id: str):
+        if user_id in self.active_connections:
+            del self.active_connections[user_id]
+        self.user_presence[user_id] = "offline"
+
+    async def send_personal_message(self, message: dict, user_id: str):
+        if user_id in self.active_connections:
+            try:
+                await self.active_connections[user_id].send_json(message)
+            except:
+                pass
+
+    async def broadcast(self, message: dict, exclude_user: Optional[str] = None):
+        for user_id, connection in self.active_connections.items():
+            if user_id != exclude_user:
+                try:
+                    await connection.send_json(message)
+                except:
+                    pass
+
+    async def broadcast_presence(self, user_id: str, status: str):
+        message = {
+            "type": "presence_update",
+            "user_id": user_id,
+            "status": status,
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        }
+        await self.broadcast(message)
+
+manager = ConnectionManager()
+
+# Initialize scheduler
+scheduler = AsyncIOScheduler()
+
+# ============== AUTO-LOGOUT FUNCTION ==============
+
+async def auto_logout_at_midnight():
+    """
+    Auto-logout function that runs at midnight IST (00:00 IST)
+    - Stops all running timers and marks them as pending for CEO/PM approval
+    - Marks reason as 'auto-midnight-logout'
+    - Creates audit log entries
+    """
+    try:
+        ist = pytz.timezone('Asia/Kolkata')
+        current_time = datetime.now(ist)
+        logger.info(f"Running auto-logout at midnight IST: {current_time}")
+        
+        # Find all running time logs
+        running_logs = await db.timelogs.find({"status": "running"}).to_list(length=None)
+        
+        for log in running_logs:
+            # Calculate duration
+            start_time = log['start_time']
+            if isinstance(start_time, str):
+                start_time = datetime.fromisoformat(start_time)
+            if not start_time.tzinfo:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            
+            end_time = datetime.now(timezone.utc)
+            duration = (end_time - start_time).total_seconds() / 3600  # hours
+            
+            # Update time log
+            await db.timelogs.update_one(
+                {"id": log['id']},
+                {
+                    "$set": {
+                        "status": "stopped",
+                        "end_time": end_time.isoformat(),
+                        "duration": duration,
+                        "approval_status": "pending",
+                        "stop_reason": "auto-midnight-logout"
+                    }
+                }
+            )
+            
+            # Create audit log
+            audit_entry = {
+                "id": str(uuid.uuid4()),
+                "action": "auto_logout",
+                "entity_type": "time_log",
+                "entity_id": log['id'],
+                "user_id": log['user_id'],
+                "performed_by": "system",
+                "details": f"Auto-logout at midnight IST. Timer duration: {duration:.2f} hours",
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            }
+            await db.audit_logs.insert_one(audit_entry)
+            
+            # Send notification to user
+            notification = {
+                "id": str(uuid.uuid4()),
+                "user_id": log['user_id'],
+                "type": "timer_auto_stopped",
+                "title": "Timer Auto-Stopped",
+                "message": f"Your running timer was automatically stopped at midnight and marked as pending for approval.",
+                "read": False,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            await db.notifications.insert_one(notification)
+            
+            # Send real-time notification via WebSocket
+            await manager.send_personal_message({
+                "type": "notification",
+                "data": notification
+            }, log['user_id'])
+        
+        logger.info(f"Auto-logout completed. Stopped {len(running_logs)} running timers.")
+        
+    except Exception as e:
+        logger.error(f"Error in auto_logout_at_midnight: {str(e)}")
+
+# ============== MODELS ==============
+
+class UserRole:
+    DEVELOPER = "developer"
+    DESIGNER = "designer"
+    TL = "team_lead"
+    MANAGER = "manager"
+    CEO = "ceo"
+    QA_TESTER = "qa_tester"
+
+class User(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    email: EmailStr
+    name: str
+    role: str
+    department: Optional[str] = None
+    salary: Optional[float] = None
+    hourly_rate: Optional[float] = None  # For payroll calculation
+    manager_id: Optional[str] = None  # ID of the user's manager
+    team_lead_id: Optional[str] = None  # ID of the user's team lead
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    is_active: bool = True
+
+class UserCreate(BaseModel):
+    email: EmailStr
+    name: str
+    password: str
+    role: str
+    department: Optional[str] = None
+    salary: Optional[float] = None
+    manager_id: Optional[str] = None
+    team_lead_id: Optional[str] = None
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+    user: User
+
+class Project(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    description: Optional[str] = None
+    budget: Optional[float] = None
+    start_date: Optional[datetime] = None  # Optional for hours-first model
+    end_date: Optional[datetime] = None  # Optional for hours-first model
+    created_by: str
+    team_members: List[str] = []
+    status: str = "active"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class Module(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    project_id: str
+    name: str
+    description: Optional[str] = None
+    allocated_hours: float  # Total hours allocated for this module
+    consumed_hours: float = 0.0  # Hours used from timer
+    pending_hours: float = 0.0  # Hours pending approval
+    assigned_to: str  # Single user assignment (not list)
+    status: str = "pending"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class Task(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    module_id: str
+    title: str
+    description: Optional[str] = None
+    assigned_to: str
+    estimated_hours: float
+    actual_hours: float = 0.0
+    status: str = "pending"
+    priority: str = "medium"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class TimeLog(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    project_id: Optional[str] = None  # Optional for QA testers
+    module_id: Optional[str] = None
+    task_id: Optional[str] = None
+    task_name: Optional[str] = None  # For QA testers who start timer without task_id
+    task_description: Optional[str] = None  # For QA testers
+    start_time: datetime
+    end_time: Optional[datetime] = None
+    duration: float = 0.0  # in hours
+    status: str = "running"  # running, paused, stopped
+    approval_status: str = "pending"  # pending, approved, rejected
+    approved_by: Optional[str] = None
+    approved_at: Optional[datetime] = None
+    stop_reason: Optional[str] = None  # manual-logout, auto-midnight-logout, manual-stop
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class DailyReport(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    date: datetime
+    work_summary: str
+    hours_worked: float
+    projects: List[str] = []
+    blockers: Optional[str] = None
+    next_day_plan: Optional[str] = None
+    submitted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class Attendance(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    date: datetime
+    check_in: datetime
+    check_out: Optional[datetime] = None
+    status: str = "present"
+    total_hours: float = 0.0
+
+class ChatStream(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    type: str  # project, team, department, organization, direct
+    description: Optional[str] = None
+    project_id: Optional[str] = None
+    members: List[str] = []
+    created_by: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    stream_id: str
+    topic: str
+    sender_id: str
+    sender_name: str
+    message_text: str
+    attachments: List[str] = []
+    mentions: List[str] = []
+    reactions: List[Dict[str, Any]] = []
+    edited_at: Optional[datetime] = None
+    is_deleted: bool = False
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class Bug(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    project_id: str
+    title: str
+    description: str
+    severity: str = "medium"  # low, medium, high, critical
+    status: str = "open"  # open, in_progress, resolved, closed
+    reported_by: str
+    reporter_name: str
+    assigned_to: Optional[str] = None
+    screenshots: List[str] = []
+    steps_to_reproduce: Optional[str] = None
+    expected_behavior: Optional[str] = None
+    actual_behavior: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    resolved_at: Optional[datetime] = None
+
+class DirectMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    sender_id: str
+    receiver_id: str
+    message_text: str
+    attachments: List[Any] = []  # Can store either string or dict with filename/original_name
+    is_read: bool = False
+    read_at: Optional[datetime] = None
+    edited_at: Optional[datetime] = None
+    is_deleted: bool = False
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class ChatGroup(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    description: Optional[str] = None
+    created_by: str
+    admins: List[str] = []  # User IDs who can manage group
+    members: List[str] = []
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class GroupMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    group_id: str
+    sender_id: str
+    sender_name: str
+    message_text: str
+    attachments: List[str] = []
+    mentions: List[str] = []
+    reactions: List[Dict[str, Any]] = []
+    edited_at: Optional[datetime] = None
+    edit_history: List[Dict[str, Any]] = []  # Track message edits
+    is_deleted: bool = False
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class PayrollEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    user_name: str
+    month: str  # Format: YYYY-MM
+    hourly_rate: float
+    approved_hours: float
+    pending_hours: float
+    manual_adjustment_hours: float = 0.0
+    manual_adjustment_reason: Optional[str] = None
+    total_salary: float
+    status: str = "draft"  # draft, finalized
+    finalized_by: Optional[str] = None
+    finalized_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class AuditLog(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_type: str  # auto-midnight-logout, manual-logout, timer-approved, timer-rejected, payroll-finalized
+    user_id: str
+    performed_by: Optional[str] = None
+    details: Dict[str, Any] = {}
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class Notification(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str  # recipient
+    sender_id: str
+    sender_name: str
+    notification_type: str  # dm, group_message, stream_message
+    message: str
+    reference_id: Optional[str] = None  # message_id or group_id
+    is_read: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class CalendarEvent(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    title: str
+    description: Optional[str] = None
+    date: str  # ISO format date string (YYYY-MM-DD)
+    event_type: str  # holiday, vacation, event
+    created_by: str
+    created_by_name: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class CalendarEventCreate(BaseModel):
+    title: str
+    description: Optional[str] = None
+    date: str  # ISO format date string
+    event_type: str  # holiday, vacation, event
+
+class CalendarEventUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    date: Optional[str] = None
+    event_type: Optional[str] = None
+
+class EstimationRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    module_id: str
+    module_name: str
+    project_id: str
+    project_name: str
+    user_id: str
+    user_name: str
+    requested_hours: float
+    current_hours: float  # Current allocated hours
+    reason: str
+    status: str = "pending"  # pending, approved, rejected
+    approved_by: Optional[str] = None
+    approved_by_name: Optional[str] = None
+    approved_at: Optional[datetime] = None
+    rejection_reason: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class EstimationRequestCreate(BaseModel):
+    requested_hours: float
+    reason: str
+
+class EstimationRequestResponse(BaseModel):
+    approved: bool
+    reason: Optional[str] = None
+
+# ============== UTILITY FUNCTIONS ==============
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.now(timezone.utc) + expires_delta
+    else:
+        expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> User:
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+    
+    user_doc = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if user_doc is None:
+        raise HTTPException(status_code=401, detail="User not found")
+    
+    # Convert ISO string timestamps back to datetime
+    if isinstance(user_doc.get('created_at'), str):
+        user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
+    
+    return User(**user_doc)
+
+async def init_ceo_user():
+    """Initialize CEO user if not exists"""
+    ceo = await db.users.find_one({"role": UserRole.CEO}, {"_id": 0})
+    if not ceo:
+        ceo_user = User(
+            email="ceo@bitai.com",
+            name="CEO Admin",
+            role=UserRole.CEO,
+            department="Management",
+            salary=0.0
+        )
+        doc = ceo_user.model_dump()
+        doc['created_at'] = doc['created_at'].isoformat()
+        doc['password'] = get_password_hash("admin123")
+        await db.users.insert_one(doc)
+        logger.info("CEO user created: ceo@bitai.com / admin123")
+
+# ============== AUTH ROUTES ==============
+
+@api_router.post("/auth/login", response_model=Token)
+async def login(credentials: UserLogin):
+    user_doc = await db.users.find_one({"email": credentials.email}, {"_id": 0})
+    if not user_doc or not verify_password(credentials.password, user_doc['password']):
+        raise HTTPException(status_code=401, detail="Incorrect email or password")
+    
+    if not user_doc.get('is_active', True):
+        raise HTTPException(status_code=401, detail="User account is disabled")
+    
+    # Convert ISO string to datetime
+    if isinstance(user_doc.get('created_at'), str):
+        user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
+    
+    user = User(**user_doc)
+    access_token = create_access_token(data={"sub": user.id})
+    
+    return Token(access_token=access_token, token_type="bearer", user=user)
+
+@api_router.get("/auth/me", response_model=User)
+async def get_me(current_user: User = Depends(get_current_user)):
+    return current_user
+
+# ============== USER MANAGEMENT (CEO ONLY) ==============
+
+@api_router.post("/users", response_model=User)
+async def create_user(user_create: UserCreate, current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can create users")
+    
+    existing = await db.users.find_one({"email": user_create.email}, {"_id": 0})
+    if existing:
+        raise HTTPException(status_code=400, detail="User with this email already exists")
+    
+    # Validate manager_id if provided
+    if user_create.manager_id:
+        manager = await db.users.find_one({"id": user_create.manager_id}, {"_id": 0})
+        if not manager or manager['role'] not in ['manager', 'ceo']:
+            raise HTTPException(status_code=400, detail="Manager must be a Manager or CEO")
+    
+    # Validate team_lead_id if provided
+    if user_create.team_lead_id:
+        team_lead = await db.users.find_one({"id": user_create.team_lead_id}, {"_id": 0})
+        if not team_lead or team_lead['role'] != 'team_lead':
+            raise HTTPException(status_code=400, detail="Team Lead must be a Team Lead")
+    
+    user = User(
+        email=user_create.email,
+        name=user_create.name,
+        role=user_create.role,
+        department=user_create.department,
+        salary=user_create.salary,
+        manager_id=user_create.manager_id,
+        team_lead_id=user_create.team_lead_id
+    )
+    
+    doc = user.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    doc['password'] = get_password_hash(user_create.password)
+    await db.users.insert_one(doc)
+    
+    return user
+
+@api_router.get("/users", response_model=List[User])
+async def get_users(current_user: User = Depends(get_current_user)):
+    users = await db.users.find({}, {"_id": 0, "password": 0}).to_list(1000)
+    for user in users:
+        if isinstance(user.get('created_at'), str):
+            user['created_at'] = datetime.fromisoformat(user['created_at'])
+    return users
+
+@api_router.put("/users/{user_id}", response_model=User)
+async def update_user(user_id: str, updates: dict, current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can update users")
+    
+    if 'password' in updates:
+        updates['password'] = get_password_hash(updates['password'])
+    
+    await db.users.update_one({"id": user_id}, {"$set": updates})
+    user_doc = await db.users.find_one({"id": user_id}, {"_id": 0, "password": 0})
+    if isinstance(user_doc.get('created_at'), str):
+        user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
+    return User(**user_doc)
+
+@api_router.delete("/users/{user_id}")
+async def delete_user(user_id: str, current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can delete users")
+    await db.users.delete_one({"id": user_id})
+    return {"message": "User deleted successfully"}
+
+@api_router.put("/users/{user_id}/salary")
+async def update_user_salary(
+    user_id: str, 
+    salary_data: dict,
+    current_user: User = Depends(get_current_user)
+):
+    """Update user salary with audit trail. CEO only."""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can update salaries")
+    
+    user = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    new_salary = salary_data.get('salary', 0)
+    effective_date = salary_data.get('effective_date')
+    reason = salary_data.get('reason', '')
+    
+    # Update user salary
+    await db.users.update_one(
+        {"id": user_id},
+        {"$set": {"salary": new_salary}}
+    )
+    
+    # Create audit log
+    audit_entry = {
+        "id": str(uuid.uuid4()),
+        "action": "salary_update",
+        "entity_type": "user",
+        "entity_id": user_id,
+        "user_id": user_id,
+        "performed_by": current_user.id,
+        "details": {
+            "old_salary": user.get('salary', 0),
+            "new_salary": new_salary,
+            "effective_date": effective_date,
+            "reason": reason,
+            "updated_by_name": current_user.name
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+    await db.audit_logs.insert_one(audit_entry)
+    
+    return {"message": "Salary updated successfully", "new_salary": new_salary}
+
+# ============== CALENDAR EVENT MANAGEMENT (CEO ONLY) ==============
+
+@api_router.post("/calendar/events", response_model=CalendarEvent)
+async def create_calendar_event(
+    event_data: CalendarEventCreate,
+    current_user: User = Depends(get_current_user)
+):
+    """Create a calendar event (holiday, vacation, or company event). CEO only."""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can create calendar events")
+    
+    # Validate event_type
+    if event_data.event_type not in ['holiday', 'vacation', 'event']:
+        raise HTTPException(status_code=400, detail="Invalid event_type. Must be 'holiday', 'vacation', or 'event'")
+    
+    # Create event
+    event = CalendarEvent(
+        **event_data.model_dump(),
+        created_by=current_user.id,
+        created_by_name=current_user.name
+    )
+    
+    doc = event.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    
+    await db.calendar_events.insert_one(doc)
+    return event
+
+@api_router.get("/calendar/events", response_model=List[CalendarEvent])
+async def get_calendar_events(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    current_user: User = Depends(get_current_user)
+):
+    """Get all calendar events, optionally filtered by date range."""
+    query = {}
+    
+    if start_date and end_date:
+        query['date'] = {'$gte': start_date, '$lte': end_date}
+    elif start_date:
+        query['date'] = {'$gte': start_date}
+    elif end_date:
+        query['date'] = {'$lte': end_date}
+    
+    events = await db.calendar_events.find(query, {"_id": 0}).sort("date", 1).to_list(length=None)
+    return [CalendarEvent(**event) for event in events]
+
+@api_router.put("/calendar/events/{event_id}", response_model=CalendarEvent)
+async def update_calendar_event(
+    event_id: str,
+    event_data: CalendarEventUpdate,
+    current_user: User = Depends(get_current_user)
+):
+    """Update a calendar event. CEO only."""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can update calendar events")
+    
+    event = await db.calendar_events.find_one({"id": event_id}, {"_id": 0})
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+    
+    update_data = {k: v for k, v in event_data.model_dump().items() if v is not None}
+    
+    if update_data.get('event_type') and update_data['event_type'] not in ['holiday', 'vacation', 'event']:
+        raise HTTPException(status_code=400, detail="Invalid event_type")
+    
+    if update_data:
+        await db.calendar_events.update_one({"id": event_id}, {"$set": update_data})
+        event.update(update_data)
+    
+    return CalendarEvent(**event)
+
+@api_router.delete("/calendar/events/{event_id}")
+async def delete_calendar_event(
+    event_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """Delete a calendar event. CEO only."""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can delete calendar events")
+    
+    result = await db.calendar_events.delete_one({"id": event_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Event not found")
+    
+    return {"message": "Event deleted successfully"}
+
+@api_router.get("/calendar/working-days/{year}/{month}")
+async def get_working_days(
+    year: int,
+    month: int,
+    current_user: User = Depends(get_current_user)
+):
+    """Calculate working days in a month, excluding only Sundays and calendar events."""
+    from calendar import monthrange
+    
+    # Get number of days in month
+    _, num_days = monthrange(year, month)
+    
+    # Get all events for this month
+    start_date = f"{year}-{month:02d}-01"
+    end_date = f"{year}-{month:02d}-{num_days:02d}"
+    
+    events = await db.calendar_events.find({
+        'date': {'$gte': start_date, '$lte': end_date}
+    }, {"_id": 0}).to_list(length=None)
+    
+    event_dates = {event['date'] for event in events}
+    
+    working_days = 0
+    weekends = []
+    holidays = []
+    
+    for day in range(1, num_days + 1):
+        date_obj = datetime(year, month, day)
+        date_str = f"{year}-{month:02d}-{day:02d}"
+        
+        # Check if Sunday only (Sunday=6, Saturday=5 is working day now)
+        if date_obj.weekday() == 6:  # Only Sunday is weekend
+            weekends.append(date_str)
+        # Check if holiday/vacation event
+        elif date_str in event_dates:
+            holidays.append(date_str)
+        else:
+            working_days += 1
+    
+    return {
+        "year": year,
+        "month": month,
+        "total_days": num_days,
+        "working_days": working_days,
+        "weekends": weekends,
+        "holidays": holidays,
+        "events": events
+    }
+
+# ============== PROJECT MANAGEMENT ==============
+
+@api_router.post("/projects", response_model=Project)
+async def create_project(project_data: dict, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can create projects")
+    
+    project = Project(**project_data, created_by=current_user.id)
+    doc = project.model_dump()
+    doc['start_date'] = doc['start_date'].isoformat()
+    doc['end_date'] = doc['end_date'].isoformat()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.projects.insert_one(doc)
+    
+    # Create project stream automatically
+    stream = ChatStream(
+        name=f"Project: {project.name}",
+        type="project",
+        project_id=project.id,
+        members=project.team_members + [current_user.id],
+        created_by=current_user.id
+    )
+    stream_doc = stream.model_dump()
+    stream_doc['created_at'] = stream_doc['created_at'].isoformat()
+    await db.chat_streams.insert_one(stream_doc)
+    
+    return project
+
+@api_router.get("/projects")
+async def get_projects(current_user: User = Depends(get_current_user)):
+    # CEO, Managers, and QA Testers can see all projects
+    # QA Testers need to see all projects to report bugs on any project
+    if current_user.role in [UserRole.CEO, UserRole.MANAGER, UserRole.QA_TESTER]:
+        projects = await db.projects.find({}, {"_id": 0}).to_list(1000)
+    else:
+        projects = await db.projects.find({"team_members": current_user.id}, {"_id": 0}).to_list(1000)
+    
+    for project in projects:
+        if isinstance(project.get('start_date'), str):
+            project['start_date'] = datetime.fromisoformat(project['start_date'])
+        if isinstance(project.get('end_date'), str):
+            project['end_date'] = datetime.fromisoformat(project['end_date'])
+        if isinstance(project.get('created_at'), str):
+            project['created_at'] = datetime.fromisoformat(project['created_at'])
+        
+        # Add team members count for each project
+        team_members = project.get('team_members', [])
+        project['team_members_count'] = len(team_members)
+    
+    return projects
+
+@api_router.get("/projects/{project_id}")
+async def get_project(project_id: str, current_user: User = Depends(get_current_user)):
+    project_doc = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not project_doc:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Check access: CEO, Manager, QA Tester can see all projects; others only if team member
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER, UserRole.QA_TESTER]:
+        if current_user.id not in project_doc.get('team_members', []):
+            raise HTTPException(status_code=403, detail="Access denied")
+    
+    if isinstance(project_doc.get('start_date'), str):
+        project_doc['start_date'] = datetime.fromisoformat(project_doc['start_date'])
+    if isinstance(project_doc.get('end_date'), str):
+        project_doc['end_date'] = datetime.fromisoformat(project_doc['end_date'])
+    if isinstance(project_doc.get('created_at'), str):
+        project_doc['created_at'] = datetime.fromisoformat(project_doc['created_at'])
+    
+    # Fetch team member details
+    team_members = project_doc.get('team_members', [])
+    team_member_details = []
+    if team_members:
+        user_cursor = db.users.find({"id": {"$in": team_members}}, {"_id": 0, "id": 1, "name": 1, "email": 1, "role": 1})
+        team_member_details = await user_cursor.to_list(1000)
+    
+    # Fetch creator details
+    created_by_user = None
+    if project_doc.get('created_by'):
+        created_by_doc = await db.users.find_one({"id": project_doc['created_by']}, {"_id": 0, "id": 1, "name": 1, "email": 1})
+        if created_by_doc:
+            created_by_user = created_by_doc
+    
+    # Get modules count for this project
+    modules_count = await db.modules.count_documents({"project_id": project_id})
+    
+    # Build response with additional details
+    response = {
+        **project_doc,
+        "team_members_details": team_member_details,
+        "team_members_count": len(team_members),
+        "created_by_user": created_by_user,
+        "modules_count": modules_count
+    }
+    
+    return response
+
+@api_router.delete("/projects/{project_id}")
+async def delete_project(project_id: str, current_user: User = Depends(get_current_user)):
+    """Delete a project and all its modules. CEO/Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can delete projects")
+    
+    # Check if project exists
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Delete all modules associated with this project
+    await db.modules.delete_many({"project_id": project_id})
+    
+    # Delete all tasks associated with this project
+    await db.tasks.delete_many({"project_id": project_id})
+    
+    # Delete the project
+    await db.projects.delete_one({"id": project_id})
+    
+    return {"message": "Project deleted successfully"}
+
+# ============== MODULE MANAGEMENT ==============
+
+@api_router.post("/modules", response_model=Module)
+async def create_module(module_data: dict, current_user: User = Depends(get_current_user)):
+    # Only CEO or Manager can create modules
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can create modules")
+    
+    # Validate assigned user exists
+    if module_data.get('assigned_to'):
+        assigned_user = await db.users.find_one({"id": module_data['assigned_to']}, {"_id": 0})
+        if not assigned_user:
+            raise HTTPException(status_code=404, detail="Assigned user not found")
+    
+    # Ensure allocated_hours is set (use estimated_hours if provided as fallback)
+    if 'allocated_hours' not in module_data and 'estimated_hours' in module_data:
+        module_data['allocated_hours'] = module_data.pop('estimated_hours')
+    
+    module = Module(**module_data)
+    doc = module.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.modules.insert_one(doc)
+    
+    # Add assigned user to project team if not already a member
+    if module_data.get('assigned_to') and module_data.get('project_id'):
+        await db.projects.update_one(
+            {"id": module_data['project_id']},
+            {"$addToSet": {"team_members": module_data['assigned_to']}}
+        )
+    
+    return module
+
+@api_router.get("/modules", response_model=List[Module])
+async def get_modules(project_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    query = {"project_id": project_id} if project_id else {}
+    modules = await db.modules.find(query, {"_id": 0}).to_list(1000)
+    for module in modules:
+        if isinstance(module.get('created_at'), str):
+            module['created_at'] = datetime.fromisoformat(module['created_at'])
+    return modules
+
+# ============== TASK MANAGEMENT ==============
+
+@api_router.post("/tasks", response_model=Task)
+async def create_task(task_data: dict, current_user: User = Depends(get_current_user)):
+    task = Task(**task_data)
+    doc = task.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.tasks.insert_one(doc)
+    return task
+
+@api_router.get("/tasks", response_model=List[Task])
+async def get_tasks(module_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    if module_id:
+        query = {"module_id": module_id}
+    elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        query = {}
+    else:
+        query = {"assigned_to": current_user.id}
+    
+    tasks = await db.tasks.find(query, {"_id": 0}).to_list(1000)
+    for task in tasks:
+        if isinstance(task.get('created_at'), str):
+            task['created_at'] = datetime.fromisoformat(task['created_at'])
+    return tasks
+
+@api_router.put("/tasks/{task_id}", response_model=Task)
+async def update_task(task_id: str, updates: dict, current_user: User = Depends(get_current_user)):
+    await db.tasks.update_one({"id": task_id}, {"$set": updates})
+    task_doc = await db.tasks.find_one({"id": task_id}, {"_id": 0})
+    if isinstance(task_doc.get('created_at'), str):
+        task_doc['created_at'] = datetime.fromisoformat(task_doc['created_at'])
+    return Task(**task_doc)
+
+# ============== MORE ESTIMATION REQUESTS ==============
+
+@api_router.post("/modules/{module_id}/request-hours", response_model=EstimationRequest)
+async def request_more_hours(
+    module_id: str,
+    request_data: EstimationRequestCreate,
+    current_user: User = Depends(get_current_user)
+):
+    """Developer/Designer requests additional hours for a module."""
+    if current_user.role not in ['developer', 'designer']:
+        raise HTTPException(status_code=403, detail="Only developers and designers can request additional hours")
+    
+    # Get module details
+    module = await db.modules.find_one({"id": module_id}, {"_id": 0})
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    
+    # Verify user is assigned to this module
+    if module.get('assigned_to') != current_user.id:
+        raise HTTPException(status_code=403, detail="You are not assigned to this module")
+    
+    # Check if there's already a pending request for this module
+    existing_pending = await db.estimation_requests.find_one({
+        "module_id": module_id,
+        "user_id": current_user.id,
+        "status": "pending"
+    }, {"_id": 0})
+    
+    if existing_pending:
+        raise HTTPException(status_code=400, detail="You already have a pending request for this module")
+    
+    # Get project details
+    project = await db.projects.find_one({"id": module['project_id']}, {"_id": 0})
+    
+    # Create estimation request
+    estimation_request = EstimationRequest(
+        module_id=module_id,
+        module_name=module['name'],
+        project_id=module['project_id'],
+        project_name=project['name'] if project else "Unknown",
+        user_id=current_user.id,
+        user_name=current_user.name,
+        requested_hours=request_data.requested_hours,
+        current_hours=module.get('allocated_hours', 0),
+        reason=request_data.reason
+    )
+    
+    doc = estimation_request.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    
+    await db.estimation_requests.insert_one(doc)
+    
+    logger.info(f"Estimation request created: {doc['id']} by {current_user.id} for module {module_id}")
+    
+    # Send notification to managers/team leads (non-blocking)
+    try:
+        manager_users = await db.users.find({"role": {"$in": ["manager", "team_lead", "ceo"]}}, {"_id": 0}).to_list(length=None)
+        
+        for manager_user in manager_users:
+            notification = {
+                "id": str(uuid.uuid4()),
+                "user_id": manager_user['id'],
+                "sender_id": current_user.id,
+                "sender_name": current_user.name,
+                "notification_type": "estimation_request",
+                "message": f"{current_user.name} requested {request_data.requested_hours} more hours for {module['name']}",
+                "reference_id": estimation_request.id,
+                "is_read": False,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            await db.notifications.insert_one(notification)
+            
+            # Send real-time notification via WebSocket (non-blocking)
+            try:
+                await manager.send_personal_message({
+                    "type": "notification",
+                    "data": notification
+                }, manager_user['id'])
+            except Exception as e:
+                logger.warning(f"Failed to send WebSocket notification to {manager_user['id']}: {str(e)}")
+                # Continue even if WebSocket fails
+    except Exception as e:
+        logger.warning(f"Failed to send notifications for estimation request: {str(e)}")
+        # Don't fail the request if notifications fail
+    
+    # Return the created request - ensure proper datetime conversion
+    return_doc = await db.estimation_requests.find_one({"id": estimation_request.id}, {"_id": 0})
+    if not return_doc:
+        # Fallback: return the model we created if DB fetch fails
+        logger.warning(f"Could not fetch created estimation request {estimation_request.id}, using created model")
+        return estimation_request
+    
+    # Convert datetime strings to datetime objects for Pydantic
+    if isinstance(return_doc.get('created_at'), str):
+        return_doc['created_at'] = datetime.fromisoformat(return_doc['created_at'])
+    if return_doc.get('approved_at') and isinstance(return_doc['approved_at'], str):
+        return_doc['approved_at'] = datetime.fromisoformat(return_doc['approved_at'])
+    
+    try:
+        return EstimationRequest(**return_doc)
+    except Exception as e:
+        logger.error(f"Error serializing EstimationRequest response: {str(e)}")
+        logger.error(f"Return doc: {return_doc}")
+        # Return simplified response to avoid validation error
+        return estimation_request
+
+@api_router.get("/estimation-requests", response_model=List[EstimationRequest])
+async def get_estimation_requests(
+    status: Optional[str] = None,
+    current_user: User = Depends(get_current_user)
+):
+    """Get estimation requests. Developers see their own, Managers/TLs see all."""
+    query = {}
+    
+    if current_user.role in ['developer', 'designer']:
+        query['user_id'] = current_user.id
+    elif current_user.role not in ['manager', 'team_lead', 'ceo']:
+        raise HTTPException(status_code=403, detail="Access denied")
+    
+    if status:
+        query['status'] = status
+    
+    requests = await db.estimation_requests.find(query, {"_id": 0}).sort("created_at", -1).to_list(length=None)
+    
+    # Convert datetime strings to datetime objects for Pydantic
+    for req in requests:
+        if isinstance(req.get('created_at'), str):
+            req['created_at'] = datetime.fromisoformat(req['created_at'])
+        if req.get('approved_at') and isinstance(req['approved_at'], str):
+            req['approved_at'] = datetime.fromisoformat(req['approved_at'])
+    
+    return [EstimationRequest(**req) for req in requests]
+
+@api_router.put("/estimation-requests/{request_id}/approve")
+async def approve_estimation_request(
+    request_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """Approve an estimation request and add hours to module. Manager/TL only."""
+    if current_user.role not in ['manager', 'team_lead', 'ceo']:
+        raise HTTPException(status_code=403, detail="Only managers and team leads can approve requests")
+    
+    request_doc = await db.estimation_requests.find_one({"id": request_id}, {"_id": 0})
+    if not request_doc:
+        raise HTTPException(status_code=404, detail="Request not found")
+    
+    if request_doc['status'] != 'pending':
+        raise HTTPException(status_code=400, detail="Request already processed")
+    
+    # Update module hours
+    module = await db.modules.find_one({"id": request_doc['module_id']}, {"_id": 0})
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    
+    current_allocated = module.get('allocated_hours', 0)
+    requested_hours = request_doc['requested_hours']
+    new_allocated_hours = current_allocated + requested_hours
+    
+    logger.info(f"Updating module {request_doc['module_id']}: {current_allocated}h + {requested_hours}h = {new_allocated_hours}h")
+    
+    result = await db.modules.update_one(
+        {"id": request_doc['module_id']},
+        {"$set": {"allocated_hours": new_allocated_hours}}
+    )
+    
+    logger.info(f"Module update result: {result.modified_count} document(s) modified")
+    
+    # Verify the update
+    updated_module = await db.modules.find_one({"id": request_doc['module_id']}, {"_id": 0})
+    logger.info(f"Module allocated_hours after update: {updated_module.get('allocated_hours')}")
+    
+    # Update request status
+    await db.estimation_requests.update_one(
+        {"id": request_id},
+        {"$set": {
+            "status": "approved",
+            "approved_by": current_user.id,
+            "approved_by_name": current_user.name,
+            "approved_at": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    
+    # Notify requester
+    notification = {
+        "id": str(uuid.uuid4()),
+        "user_id": request_doc['user_id'],
+        "sender_id": current_user.id,
+        "sender_name": current_user.name,
+        "notification_type": "estimation_approved",
+        "message": f"Your request for {request_doc['requested_hours']} hours on {request_doc['module_name']} has been approved",
+        "reference_id": request_id,
+        "is_read": False,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.notifications.insert_one(notification)
+    
+    await manager.send_personal_message({
+        "type": "notification",
+        "data": notification
+    }, request_doc['user_id'])
+    
+    return {"message": "Request approved successfully", "new_allocated_hours": new_allocated_hours}
+
+@api_router.put("/estimation-requests/{request_id}/reject")
+async def reject_estimation_request(
+    request_id: str,
+    response_data: EstimationRequestResponse,
+    current_user: User = Depends(get_current_user)
+):
+    """Reject an estimation request. Manager/TL only."""
+    if current_user.role not in ['manager', 'team_lead', 'ceo']:
+        raise HTTPException(status_code=403, detail="Only managers and team leads can reject requests")
+    
+    request_doc = await db.estimation_requests.find_one({"id": request_id}, {"_id": 0})
+    if not request_doc:
+        raise HTTPException(status_code=404, detail="Request not found")
+    
+    if request_doc['status'] != 'pending':
+        raise HTTPException(status_code=400, detail="Request already processed")
+    
+    # Update request status
+    await db.estimation_requests.update_one(
+        {"id": request_id},
+        {"$set": {
+            "status": "rejected",
+            "approved_by": current_user.id,
+            "approved_by_name": current_user.name,
+            "approved_at": datetime.now(timezone.utc).isoformat(),
+            "rejection_reason": response_data.reason
+        }}
+    )
+    
+    # Notify requester
+    notification = {
+        "id": str(uuid.uuid4()),
+        "user_id": request_doc['user_id'],
+        "sender_id": current_user.id,
+        "sender_name": current_user.name,
+        "notification_type": "estimation_rejected",
+        "message": f"Your request for {request_doc['requested_hours']} hours on {request_doc['module_name']} has been rejected",
+        "reference_id": request_id,
+        "is_read": False,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.notifications.insert_one(notification)
+    
+    await manager.send_personal_message({
+        "type": "notification",
+        "data": notification
+    }, request_doc['user_id'])
+    
+    return {"message": "Request rejected successfully"}
+
+# ============== TIME TRACKING ==============
+
+@api_router.post("/timelogs/start", response_model=TimeLog)
+async def start_timer(timer_data: dict, current_user: User = Depends(get_current_user)):
+    # Check if user has running timer
+    existing = await db.timelogs.find_one({"user_id": current_user.id, "status": "running"}, {"_id": 0})
+    if existing:
+        raise HTTPException(status_code=400, detail="You already have a running timer")
+    
+    # QA Testers and CEO can start timer without project/module
+    if current_user.role in [UserRole.QA_TESTER, UserRole.CEO]:
+        # For QA testers and CEO, create timer with just task info
+        timelog_data = {
+            "user_id": current_user.id,
+            "project_id": None,  # Timers don't require project for QA/CEO
+            "module_id": None,
+            "task_id": None,
+            "start_time": datetime.now(timezone.utc),
+            "status": "running",
+            "approval_status": "pending",
+            "task_name": timer_data.get('task_name', ''),
+            "task_description": timer_data.get('task_description', '')
+        }
+        timelog = TimeLog(**timelog_data)
+        doc = timelog.model_dump(exclude_none=True)
+        doc['start_time'] = doc['start_time'].isoformat()
+        doc['created_at'] = doc['created_at'].isoformat()
+        await db.timelogs.insert_one(doc)
+        return timelog
+    
+    # Regular users: require project/module
+    if not timer_data.get('project_id'):
+        raise HTTPException(status_code=400, detail="Project ID is required")
+    
+    # Check if module has pending estimation request AND no remaining hours
+    if timer_data.get('module_id'):
+        module = await db.modules.find_one({"id": timer_data['module_id']}, {"_id": 0})
+        if not module:
+            raise HTTPException(status_code=404, detail="Module not found")
+        
+        # Calculate remaining hours
+        consumed_hours = module.get('consumed_hours', 0)
+        pending_hours = module.get('pending_hours', 0)
+        allocated_hours = module.get('allocated_hours', 0)
+        remaining_hours = allocated_hours - consumed_hours - pending_hours
+        
+        # Check for pending estimation request
+        pending_request = await db.estimation_requests.find_one({
+            "module_id": timer_data['module_id'],
+            "user_id": current_user.id,
+            "status": "pending"
+        }, {"_id": 0})
+        
+        # Only block if there's a pending request AND no remaining hours
+        if pending_request and remaining_hours <= 0:
+            raise HTTPException(
+                status_code=400, 
+                detail="Cannot start timer. You have a pending estimation request for this module and no remaining hours available"
+            )
+    
+    timelog = TimeLog(**timer_data, user_id=current_user.id, start_time=datetime.now(timezone.utc))
+    doc = timelog.model_dump()
+    doc['start_time'] = doc['start_time'].isoformat()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.timelogs.insert_one(doc)
+    return timelog
+
+@api_router.put("/timelogs/{timelog_id}/pause")
+async def pause_timer(timelog_id: str, current_user: User = Depends(get_current_user)):
+    timelog_doc = await db.timelogs.find_one({"id": timelog_id, "user_id": current_user.id}, {"_id": 0})
+    if not timelog_doc:
+        raise HTTPException(status_code=404, detail="Timer not found")
+    
+    if timelog_doc['status'] != "running":
+        raise HTTPException(status_code=400, detail="Timer is not running")
+    
+    start_time = datetime.fromisoformat(timelog_doc['start_time']) if isinstance(timelog_doc['start_time'], str) else timelog_doc['start_time']
+    duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+    
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": {"status": "paused", "duration": duration, "end_time": datetime.now(timezone.utc).isoformat()}}
+    )
+    return {"message": "Timer paused"}
+
+@api_router.put("/timelogs/{timelog_id}/stop")
+async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_user)):
+    timelog_doc = await db.timelogs.find_one({"id": timelog_id, "user_id": current_user.id}, {"_id": 0})
+    if not timelog_doc:
+        raise HTTPException(status_code=404, detail="Timer not found")
+    
+    start_time = datetime.fromisoformat(timelog_doc['start_time']) if isinstance(timelog_doc['start_time'], str) else timelog_doc['start_time']
+    duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+    
+    # Check if timer should be auto-approved based on remaining module hours
+    approval_status = "pending"  # Default to pending
+    approved_by = None
+    approved_at = None
+    
+    if timelog_doc.get('module_id'):
+        # Get module details
+        module = await db.modules.find_one({"id": timelog_doc['module_id']}, {"_id": 0})
+        if module:
+            allocated = module.get('allocated_hours', 0)
+            consumed = module.get('consumed_hours', 0)
+            pending = module.get('pending_hours', 0)
+            remaining_hours = allocated - consumed - pending
+            
+            # Auto-approve if timer duration <= remaining hours
+            if duration <= remaining_hours:
+                approval_status = "approved"
+                approved_by = current_user.id
+                approved_at = datetime.now(timezone.utc).isoformat()
+    
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": {
+            "status": "stopped", 
+            "duration": duration, 
+            "end_time": datetime.now(timezone.utc).isoformat(),
+            "approval_status": approval_status,
+            "approved_by": approved_by,
+            "approved_at": approved_at
+        }}
+    )
+    
+    # Update task actual hours
+    if timelog_doc.get('task_id'):
+        await db.tasks.update_one(
+            {"id": timelog_doc['task_id']},
+            {"$inc": {"actual_hours": duration}}
+        )
+    
+    # Update module hours based on approval status
+    if timelog_doc.get('module_id'):
+        if approval_status == "approved":
+            # Add to consumed hours (within budget)
+            await db.modules.update_one(
+                {"id": timelog_doc['module_id']},
+                {"$inc": {"consumed_hours": duration}}
+            )
+        else:
+            # Add to pending hours (exceeded budget, needs approval)
+            await db.modules.update_one(
+                {"id": timelog_doc['module_id']},
+                {"$inc": {"pending_hours": duration}}
+            )
+    
+    return {"message": "Timer stopped", "duration": duration}
+
+@api_router.get("/timelogs", response_model=List[TimeLog])
+async def get_timelogs(current_user: User = Depends(get_current_user)):
+    if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        timelogs = await db.timelogs.find({}, {"_id": 0}).to_list(1000)
+    else:
+        timelogs = await db.timelogs.find({"user_id": current_user.id}, {"_id": 0}).to_list(1000)
+    
+    for log in timelogs:
+        if isinstance(log.get('start_time'), str):
+            log['start_time'] = datetime.fromisoformat(log['start_time'])
+        if log.get('end_time') and isinstance(log['end_time'], str):
+            log['end_time'] = datetime.fromisoformat(log['end_time'])
+        if isinstance(log.get('created_at'), str):
+            log['created_at'] = datetime.fromisoformat(log['created_at'])
+        
+        # Enrich with task details so CEO can see task and description in payroll timesheet
+        if (not log.get('task_name') or not log.get('task_description')) and log.get('task_id'):
+            task_doc = await db.tasks.find_one({"id": log['task_id']}, {"_id": 0, "title": 1, "description": 1})
+            if task_doc:
+                if not log.get('task_name'):
+                    log['task_name'] = task_doc.get('title')
+                if not log.get('task_description'):
+                    log['task_description'] = task_doc.get('description')
+    return timelogs
+
+@api_router.get("/timelogs/active")
+async def get_active_timer(current_user: User = Depends(get_current_user)):
+    timelog = await db.timelogs.find_one({"user_id": current_user.id, "status": "running"}, {"_id": 0})
+    if not timelog:
+        return None
+    
+    if isinstance(timelog.get('start_time'), str):
+        timelog['start_time'] = datetime.fromisoformat(timelog['start_time'])
+    if isinstance(timelog.get('created_at'), str):
+        timelog['created_at'] = datetime.fromisoformat(timelog['created_at'])
+    return timelog
+
+@api_router.get("/timelogs/daily-summary/{date}")
+async def get_daily_summary(date: str, current_user: User = Depends(get_current_user)):
+    """Get task-wise timer summary for a specific date. Format: YYYY-MM-DD"""
+    try:
+        # Parse date - handle both YYYY-MM-DD and YYYY-MM-DDTHH:MM:SS formats
+        if 'T' in date:
+            target_date = datetime.fromisoformat(date).date()
+        else:
+            target_date = datetime.strptime(date, "%Y-%m-%d").date()
+        
+        start_of_day = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
+        end_of_day = datetime.combine(target_date, datetime.max.time()).replace(tzinfo=timezone.utc)
+        
+        # Get all timelogs for this user on this date
+        timelogs = await db.timelogs.find({
+            "user_id": current_user.id,
+            "start_time": {
+                "$gte": start_of_day.isoformat(),
+                "$lte": end_of_day.isoformat()
+            }
+        }, {"_id": 0}).to_list(length=None)
+        
+        # Group by task and calculate totals
+        task_summary = {}
+        total_hours = 0.0
+        
+        for log in timelogs:
+            task_key = log.get('task_id', 'no-task')
+            
+            if task_key not in task_summary:
+                task_summary[task_key] = {
+                    'task_id': task_key,
+                    'project_id': log.get('project_id'),
+                    'module_id': log.get('module_id'),
+                    'total_hours': 0.0,
+                    'entries': []
+                }
+            
+            duration = log.get('duration', 0.0)
+            task_summary[task_key]['total_hours'] += duration
+            total_hours += duration
+            
+            entry_data = {
+                'id': log['id'],
+                'start_time': log['start_time'],
+                'end_time': log.get('end_time'),
+                'duration': duration,
+                'status': log['status'],
+                'approval_status': log.get('approval_status', 'pending')
+            }
+            # Include task_name and task_description for QA/CEO timers
+            if log.get('task_name'):
+                entry_data['task_name'] = log['task_name']
+            if log.get('task_description'):
+                entry_data['task_description'] = log['task_description']
+            task_summary[task_key]['entries'].append(entry_data)
+        
+        # Get task names
+        for task_data in task_summary.values():
+            if task_data['task_id'] != 'no-task':
+                task = await db.tasks.find_one({"id": task_data['task_id']}, {"_id": 0})
+                if task:
+                    task_data['task_name'] = task.get('title', task.get('name', 'Unknown Task'))
+                    # Get project and module names
+                    if task_data.get('project_id'):
+                        project = await db.projects.find_one({"id": task_data['project_id']}, {"_id": 0})
+                        if project:
+                            task_data['project_name'] = project['name']
+                    if task_data.get('module_id'):
+                        module = await db.modules.find_one({"id": task_data['module_id']}, {"_id": 0})
+                        if module:
+                            task_data['module_name'] = module['name']
+            else:
+                task_data['task_name'] = 'No Task Specified'
+                # For 'no-task' entries, try to get task_name from the first entry if available
+                if task_data['entries'] and task_data['entries'][0].get('task_name'):
+                    task_data['task_name'] = task_data['entries'][0]['task_name']
+        
+        return {
+            'date': date,
+            'total_hours': round(total_hours, 2),
+            'task_summary': list(task_summary.values())
+        }
+        
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid date format. Expected YYYY-MM-DD: {str(e)}")
+    except Exception as e:
+        logger.error(f"Error in daily-summary endpoint: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+@api_router.get("/timelogs/task-summary/{task_id}")
+async def get_task_summary(task_id: str, current_user: User = Depends(get_current_user)):
+    """Get all timer entries for a specific task."""
+    # Get task details
+    task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    
+    # Get all timelogs for this task
+    timelogs = await db.timelogs.find({
+        "task_id": task_id
+    }, {"_id": 0}).sort("start_time", -1).to_list(length=None)
+    
+    total_hours = sum(log.get('duration', 0.0) for log in timelogs)
+    
+    # Get project and module names
+    project_name = None
+    module_name = None
+    
+    if task.get('project_id'):
+        project = await db.projects.find_one({"id": task['project_id']}, {"_id": 0})
+        if project:
+            project_name = project['name']
+    
+    if task.get('module_id'):
+        module = await db.modules.find_one({"id": task['module_id']}, {"_id": 0})
+        if module:
+            module_name = module['name']
+    
+    return {
+        'task': {
+            'id': task['id'],
+            'name': task.get('title', task.get('name', 'Unknown Task')),
+            'description': task.get('description'),
+            'project_name': project_name,
+            'module_name': module_name
+        },
+        'total_hours': round(total_hours, 2),
+        'entries': timelogs
+    }
+
+# ============== DAILY REPORTS ==============
+
+@api_router.post("/reports/daily", response_model=DailyReport)
+async def submit_daily_report(report_data: dict, current_user: User = Depends(get_current_user)):
+    report = DailyReport(**report_data, user_id=current_user.id)
+    doc = report.model_dump()
+    doc['date'] = doc['date'].isoformat()
+    doc['submitted_at'] = doc['submitted_at'].isoformat()
+    await db.daily_reports.insert_one(doc)
+    return report
+
+@api_router.get("/reports/daily", response_model=List[DailyReport])
+async def get_daily_reports(user_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER, UserRole.TL]:
+        query = {"user_id": user_id}
+    elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        query = {}
+    else:
+        query = {"user_id": current_user.id}
+    
+    reports = await db.daily_reports.find(query, {"_id": 0}).to_list(1000)
+    for report in reports:
+        if isinstance(report.get('date'), str):
+            report['date'] = datetime.fromisoformat(report['date'])
+        if isinstance(report.get('submitted_at'), str):
+            report['submitted_at'] = datetime.fromisoformat(report['submitted_at'])
+    return reports
+
+# ============== ATTENDANCE ==============
+
+@api_router.post("/attendance/checkin", response_model=Attendance)
+async def check_in(current_user: User = Depends(get_current_user)):
+    today = datetime.now(timezone.utc).date()
+    today_str = today.isoformat()  # YYYY-MM-DD format
+    
+    # Check if already checked in using date string for consistency
+    existing = await db.attendance.find_one({"user_id": current_user.id, "date": today_str}, {"_id": 0})
+    if existing:
+        raise HTTPException(status_code=400, detail="Already checked in today")
+    
+    attendance = Attendance(
+        user_id=current_user.id,
+        date=datetime.now(timezone.utc),
+        check_in=datetime.now(timezone.utc)
+    )
+    doc = attendance.model_dump()
+    # Store date as date string (YYYY-MM-DD) for consistent querying with checkout
+    doc['date'] = today_str
+    doc['check_in'] = doc['check_in'].isoformat()
+    await db.attendance.insert_one(doc)
+    return attendance
+
+@api_router.put("/attendance/checkout")
+async def check_out(current_user: User = Depends(get_current_user)):
+    today = datetime.now(timezone.utc).date()
+    attendance = await db.attendance.find_one({"user_id": current_user.id, "date": today.isoformat()}, {"_id": 0})
+    if not attendance:
+        raise HTTPException(status_code=400, detail="No check-in found for today")
+    
+    if attendance.get('check_out'):
+        raise HTTPException(status_code=400, detail="Already checked out")
+    
+    check_in = datetime.fromisoformat(attendance['check_in']) if isinstance(attendance['check_in'], str) else attendance['check_in']
+    total_hours = (datetime.now(timezone.utc) - check_in).total_seconds() / 3600
+    
+    await db.attendance.update_one(
+        {"id": attendance['id']},
+        {"$set": {"check_out": datetime.now(timezone.utc).isoformat(), "total_hours": total_hours}}
+    )
+    return {"message": "Checked out successfully", "total_hours": total_hours}
+
+@api_router.get("/attendance", response_model=List[Attendance])
+async def get_attendance(user_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        query = {"user_id": user_id}
+    elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        query = {}
+    else:
+        query = {"user_id": current_user.id}
+    
+    attendance_list = await db.attendance.find(query, {"_id": 0}).to_list(1000)
+    for att in attendance_list:
+        # Keep date as string (YYYY-MM-DD) for consistent frontend matching
+        # Only convert check_in and check_out to datetime objects
+        if isinstance(att.get('check_in'), str):
+            att['check_in'] = datetime.fromisoformat(att['check_in'])
+        if att.get('check_out') and isinstance(att['check_out'], str):
+            att['check_out'] = datetime.fromisoformat(att['check_out'])
+        # Date remains as string (YYYY-MM-DD) for easy comparison
+    return attendance_list
+
+# ============== CHAT STREAMS ==============
+
+@api_router.post("/chat/streams", response_model=ChatStream)
+async def create_stream(stream_data: dict, current_user: User = Depends(get_current_user)):
+    stream = ChatStream(**stream_data, created_by=current_user.id)
+    if current_user.id not in stream.members:
+        stream.members.append(current_user.id)
+    
+    doc = stream.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.chat_streams.insert_one(doc)
+    return stream
+
+@api_router.get("/chat/streams", response_model=List[ChatStream])
+async def get_streams(current_user: User = Depends(get_current_user)):
+    if current_user.role == UserRole.CEO:
+        streams = await db.chat_streams.find({}, {"_id": 0}).to_list(1000)
+    else:
+        streams = await db.chat_streams.find({"members": current_user.id}, {"_id": 0}).to_list(1000)
+    
+    for stream in streams:
+        if isinstance(stream.get('created_at'), str):
+            stream['created_at'] = datetime.fromisoformat(stream['created_at'])
+    return streams
+
+# ============== CHAT MESSAGES ==============
+
+@api_router.post("/chat/messages", response_model=ChatMessage)
+async def send_message(
+    stream_id: str = Form(...),
+    topic: str = Form(...),
+    message_text: str = Form(...),
+    mentions: str = Form("[]"),
+    file: Optional[UploadFile] = File(None),
+    current_user: User = Depends(get_current_user)
+):
+    attachments = []
+    
+    if file:
+        file_ext = file.filename.split('.')[-1]
+        filename = f"{uuid.uuid4()}.{file_ext}"
+        file_path = f"/app/backend/uploads/chat_files/{filename}"
+        
+        async with aiofiles.open(file_path, 'wb') as f:
+            content = await file.read()
+            await f.write(content)
+        
+        attachments.append(filename)
+    
+    message = ChatMessage(
+        stream_id=stream_id,
+        topic=topic,
+        sender_id=current_user.id,
+        sender_name=current_user.name,
+        message_text=message_text,
+        attachments=attachments,
+        mentions=json.loads(mentions)
+    )
+    
+    doc = message.model_dump()
+    doc['timestamp'] = doc['timestamp'].isoformat()
+    await db.chat_messages.insert_one(doc)
+    
+    # Get stream info for notifications
+    stream = await db.chat_streams.find_one({"id": stream_id}, {"_id": 0})
+    
+    # Send notifications to stream members except sender
+    if stream:
+        for member_id in stream.get('members', []):
+            if member_id != current_user.id:
+                notification = Notification(
+                    user_id=member_id,
+                    sender_id=current_user.id,
+                    sender_name=current_user.name,
+                    notification_type="stream_message",
+                    message=f"{current_user.name} in #{stream['name']}: {message_text[:50]}",
+                    reference_id=stream_id
+                )
+                notif_doc = notification.model_dump()
+                notif_doc['created_at'] = notif_doc['created_at'].isoformat()
+                await db.notifications.insert_one(notif_doc)
+                
+                # Send WebSocket notification
+                await manager.send_personal_message({
+                    "type": "notification",
+                    "notification": notification.model_dump(mode='json')
+                }, member_id)
+    
+    # Broadcast to WebSocket clients
+    await manager.broadcast({
+        "type": "new_message",
+        "message": message.model_dump(mode='json')
+    })
+    
+    return message
+
+@api_router.get("/chat/messages", response_model=List[ChatMessage])
+async def get_messages(stream_id: str, topic: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    query = {"stream_id": stream_id, "is_deleted": False}
+    if topic:
+        query["topic"] = topic
+    
+    messages = await db.chat_messages.find(query, {"_id": 0}).sort("timestamp", 1).to_list(1000)
+    for msg in messages:
+        if isinstance(msg.get('timestamp'), str):
+            msg['timestamp'] = datetime.fromisoformat(msg['timestamp'])
+        if msg.get('edited_at') and isinstance(msg['edited_at'], str):
+            msg['edited_at'] = datetime.fromisoformat(msg['edited_at'])
+    return messages
+
+@api_router.get("/chat/messages/{stream_id}/topics")
+async def get_topics(stream_id: str, current_user: User = Depends(get_current_user)):
+    pipeline = [
+        {"$match": {"stream_id": stream_id, "is_deleted": False}},
+        {"$group": {"_id": "$topic", "last_message": {"$max": "$timestamp"}, "count": {"$sum": 1}}},
+        {"$sort": {"last_message": -1}}
+    ]
+    topics = await db.chat_messages.aggregate(pipeline).to_list(100)
+    return topics
+
+@api_router.put("/chat/messages/{message_id}/react")
+async def react_to_message(message_id: str, reaction: dict, current_user: User = Depends(get_current_user)):
+    message = await db.chat_messages.find_one({"id": message_id}, {"_id": 0})
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found")
+    
+    reactions = message.get('reactions', [])
+    reactions.append({
+        "emoji": reaction['emoji'],
+        "user_id": current_user.id,
+        "user_name": current_user.name
+    })
+    
+    await db.chat_messages.update_one({"id": message_id}, {"$set": {"reactions": reactions}})
+    return {"message": "Reaction added"}
+
+@api_router.get("/chat/files/{filename}")
+async def get_chat_file(filename: str):
+    from fastapi.responses import FileResponse
+    # Use relative path for Windows compatibility
+    file_path = Path(__file__).parent / "uploads" / "chat_files" / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(file_path))
+
+# ============== DASHBOARD STATS ==============
+
+@api_router.get("/dashboard/stats")
+async def get_dashboard_stats(current_user: User = Depends(get_current_user)):
+    stats = {}
+    
+    if current_user.role == UserRole.CEO:
+        # CEO dashboard - unchanged
+        stats['total_users'] = await db.users.count_documents({})
+        stats['total_projects'] = await db.projects.count_documents({})
+        stats['active_projects'] = await db.projects.count_documents({"status": "active"})
+        stats['total_modules'] = await db.modules.count_documents({})
+        
+        # Time logged today
+        today = datetime.now(timezone.utc).date()
+        timelogs_today = await db.timelogs.find({
+            "user_id": current_user.id,
+            "created_at": {"$regex": f"^{today.isoformat()}"}
+        }, {"_id": 0}).to_list(100)
+        
+        hours_today = 0
+        for log in timelogs_today:
+            if log.get('status') == 'running' and log.get('start_time'):
+                start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
+                if not start_time.tzinfo:
+                    start_time = start_time.replace(tzinfo=timezone.utc)
+                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                hours_today += current_duration
+            else:
+                hours_today += log.get('duration', 0)
+        
+        stats['hours_today'] = round(hours_today, 2)
+    elif current_user.role == UserRole.MANAGER:
+        stats['total_projects'] = await db.projects.count_documents({})
+        stats['active_projects'] = await db.projects.count_documents({"status": "active"})
+        stats['team_members'] = await db.users.count_documents({"role": {"$in": [UserRole.DEVELOPER, UserRole.DESIGNER]}})
+        
+        # Time logged today
+        today = datetime.now(timezone.utc).date()
+        timelogs_today = await db.timelogs.find({
+            "user_id": current_user.id,
+            "created_at": {"$regex": f"^{today.isoformat()}"}
+        }, {"_id": 0}).to_list(100)
+        
+        hours_today = 0
+        for log in timelogs_today:
+            if log.get('status') == 'running' and log.get('start_time'):
+                start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
+                if not start_time.tzinfo:
+                    start_time = start_time.replace(tzinfo=timezone.utc)
+                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                hours_today += current_duration
+            else:
+                hours_today += log.get('duration', 0)
+        
+        stats['hours_today'] = round(hours_today, 2)
+    else:
+        stats['assigned_tasks'] = await db.tasks.count_documents({"assigned_to": current_user.id})
+        stats['pending_tasks'] = await db.tasks.count_documents({"assigned_to": current_user.id, "status": "pending"})
+        stats['completed_tasks'] = await db.tasks.count_documents({"assigned_to": current_user.id, "status": "completed"})
+        
+        # Time logged today
+        today = datetime.now(timezone.utc).date()
+        timelogs_today = await db.timelogs.find({
+            "user_id": current_user.id,
+            "created_at": {"$regex": f"^{today.isoformat()}"}
+        }, {"_id": 0}).to_list(100)
+        
+        hours_today = 0
+        for log in timelogs_today:
+            if log.get('status') == 'running' and log.get('start_time'):
+                start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
+                if not start_time.tzinfo:
+                    start_time = start_time.replace(tzinfo=timezone.utc)
+                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                hours_today += current_duration
+            else:
+                hours_today += log.get('duration', 0)
+        
+        stats['hours_today'] = round(hours_today, 2)
+    
+    return stats
+
+@api_router.get("/dashboard/work-hours")
+async def get_work_hours_dashboard(current_user: User = Depends(get_current_user)):
+    """Get work hours dashboard data (required, completed, remaining, overtime, monthly chart, calendar)"""
+    from calendar import monthrange
+    
+    now = datetime.now(timezone.utc)
+    year = now.year
+    month = now.month
+    month_str = f"{year}-{month:02d}"
+    
+    # Get working days (excluding Sundays and holidays)
+    _, num_days = monthrange(year, month)
+    
+    # Get calendar events for this month
+    start_date = f"{year}-{month:02d}-01"
+    end_date = f"{year}-{month:02d}-{num_days:02d}"
+    
+    events = await db.calendar_events.find({
+        'date': {'$gte': start_date, '$lte': end_date}
+    }, {"_id": 0}).to_list(length=None)
+    
+    event_dates = {event['date']: event for event in events}
+    
+    # Calculate working days and identify Sundays/holidays
+    working_days = 0
+    weekends = []
+    holidays = []
+    daily_required = {}  # day -> required hours (9 if working day, 0 otherwise)
+    
+    for day in range(1, num_days + 1):
+        date_obj = datetime(year, month, day)
+        date_str = f"{year}-{month:02d}-{day:02d}"
+        weekday = date_obj.weekday()
+        
+        if weekday == 6:  # Sunday
+            weekends.append(date_str)
+            daily_required[day] = 0
+        elif date_str in event_dates:
+            event = event_dates[date_str]
+            if event.get('event_type') in ['holiday', 'vacation']:
+                holidays.append(date_str)
+                daily_required[day] = 0
+            else:
+                working_days += 1
+                daily_required[day] = 9
+        else:
+            working_days += 1
+            daily_required[day] = 9
+    
+    # Get all timelogs for this month - use start_time to find logs in this month
+    # Include both approved and pending (exclude rejected)
+    start_of_month = datetime(year, month, 1).replace(tzinfo=timezone.utc)
+    end_of_month = datetime(year, month, num_days, 23, 59, 59).replace(tzinfo=timezone.utc)
+    
+    all_timelogs = await db.timelogs.find({
+        "user_id": current_user.id,
+        "start_time": {
+            "$gte": start_of_month.isoformat(),
+            "$lte": end_of_month.isoformat()
+        },
+        "approval_status": {"$ne": "rejected"}
+    }, {"_id": 0}).to_list(1000)
+    
+    # Calculate daily hours logged
+    daily_logged = {}  # day -> logged hours
+    daily_logged_pending = {}  # day -> pending hours (for display)
+    for day in range(1, num_days + 1):
+        daily_logged[day] = 0
+        daily_logged_pending[day] = 0
+    
+    total_logged = 0
+    total_pending = 0
+    
+    # Process stopped timelogs
+    stopped_timelogs = [log for log in all_timelogs if log.get('status') == 'stopped']
+    for log in stopped_timelogs:
+        if log.get('start_time'):
+            start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
+            if not start_time.tzinfo:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            
+            # Only process if it's in the correct month
+            if start_time.year == year and start_time.month == month:
+                day = start_time.day
+                duration = log.get('duration', 0)
+                
+                if day in daily_logged:
+                    if log.get('approval_status') == 'approved':
+                        daily_logged[day] += duration
+                        total_logged += duration
+                    elif log.get('approval_status') == 'pending':
+                        daily_logged_pending[day] += duration
+                        total_pending += duration
+    
+    # Include running timer if it's from this month
+    running_timers = [log for log in all_timelogs if log.get('status') == 'running']
+    for running_timer in running_timers:
+        if running_timer.get('start_time'):
+            start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
+            if not start_time.tzinfo:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            
+            # Only process if it's in the correct month
+            if start_time.year == year and start_time.month == month:
+                day = start_time.day
+                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                
+                if day in daily_logged_pending:
+                    daily_logged_pending[day] += current_duration
+                    total_pending += current_duration
+    
+    # Calculate summary
+    required_hours = working_days * 9
+    completed_hours = round(total_logged, 2)
+    remaining_hours = max(0, required_hours - completed_hours)
+    overtime_hours = max(0, completed_hours - required_hours)
+    completion_percentage = (completed_hours / required_hours * 100) if required_hours > 0 else 0
+    
+    # Build calendar data
+    calendar_data = {}
+    for day in range(1, num_days + 1):
+        date_str = f"{year}-{month:02d}-{day:02d}"
+        date_obj = datetime(year, month, day)
+        
+        if date_str in weekends:
+            calendar_data[day] = {"type": "sunday", "hours": 0}
+        elif date_str in holidays:
+            calendar_data[day] = {"type": "holiday", "hours": 0, "event": event_dates.get(date_str, {}).get('name', 'Holiday')}
+        else:
+            logged = daily_logged.get(day, 0)
+            calendar_data[day] = {"type": "worked" if logged > 0 else "regular", "hours": round(logged, 1)}
+    
+    # Build monthly chart data - include both approved and pending for display
+    chart_data = []
+    for day in range(1, num_days + 1):
+        logged_approved = daily_logged.get(day, 0)
+        logged_pending = daily_logged_pending.get(day, 0)
+        logged_total = logged_approved + logged_pending
+        
+        chart_data.append({
+            "day": day,
+            "required": daily_required.get(day, 0),
+            "logged": round(logged_approved, 1),  # Only approved for summary calculation
+            "logged_total": round(logged_total, 1),  # Total (approved + pending) for chart display
+            "pending": round(logged_pending, 1)
+        })
+    
+    return {
+        "summary": {
+            "required_hours": required_hours,
+            "working_days": working_days,
+            "completed_hours": completed_hours,
+            "completion_percentage": round(completion_percentage, 1),
+            "remaining_hours": round(remaining_hours, 2),
+            "overtime_hours": round(overtime_hours, 2)
+        },
+        "chart_data": chart_data,
+        "calendar_data": calendar_data,
+        "month": month,
+        "year": year,
+        "month_name": now.strftime("%B %Y")
+    }
+
+# ============== BUG REPORTING ==============
+
+@api_router.post("/bugs", response_model=Bug)
+async def create_bug(
+    project_id: str = Form(...),
+    title: str = Form(...),
+    description: str = Form(...),
+    severity: str = Form("medium"),
+    assigned_to: str = Form(None),
+    steps_to_reproduce: str = Form(None),
+    expected_behavior: str = Form(None),
+    actual_behavior: str = Form(None),
+    screenshots: List[UploadFile] = File([]),
+    current_user: User = Depends(get_current_user)
+):
+    # Only QA testers can create bug reports
+    if current_user.role != UserRole.QA_TESTER:
+        raise HTTPException(status_code=403, detail="Only QA Testers can report bugs")
+    
+    # Check if project exists
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Validate assigned user if provided
+    if assigned_to:
+        assigned_user = await db.users.find_one({"id": assigned_to}, {"_id": 0})
+        if not assigned_user:
+            raise HTTPException(status_code=404, detail="Assigned user not found")
+    
+    screenshot_files = []
+    for screenshot in screenshots:
+        if screenshot.filename:
+            file_ext = screenshot.filename.split('.')[-1]
+            filename = f"{uuid.uuid4()}.{file_ext}"
+            file_path = f"/app/backend/uploads/chat_files/{filename}"
+            
+            async with aiofiles.open(file_path, 'wb') as f:
+                content = await screenshot.read()
+                await f.write(content)
+            
+            screenshot_files.append(filename)
+    
+    bug = Bug(
+        project_id=project_id,
+        title=title,
+        description=description,
+        severity=severity,
+        reported_by=current_user.id,
+        reporter_name=current_user.name,
+        assigned_to=assigned_to,
+        screenshots=screenshot_files,
+        steps_to_reproduce=steps_to_reproduce,
+        expected_behavior=expected_behavior,
+        actual_behavior=actual_behavior
+    )
+    
+    doc = bug.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.bugs.insert_one(doc)
+    
+    # Send notification to assigned user if provided
+    if assigned_to:
+        notification = {
+            "id": str(uuid.uuid4()),
+            "user_id": assigned_to,
+            "type": "bug_assigned",
+            "title": "Bug Assigned to You",
+            "message": f"A new bug '{title}' has been assigned to you",
+            "read": False,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.notifications.insert_one(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification
+        }, assigned_to)
+    
+    return bug
+
+@api_router.get("/bugs", response_model=List[Bug])
+async def get_bugs(project_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    # All users can see bugs now (changed from previous restriction)
+    # Filter by project if provided
+    query = {"project_id": project_id} if project_id else {}
+    
+    bugs = await db.bugs.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    
+    # Add user information for assigned_to field
+    for bug in bugs:
+        if isinstance(bug.get('created_at'), str):
+            bug['created_at'] = datetime.fromisoformat(bug['created_at'])
+        if bug.get('resolved_at') and isinstance(bug['resolved_at'], str):
+            bug['resolved_at'] = datetime.fromisoformat(bug['resolved_at'])
+        
+        # Get assigned user name if assigned
+        if bug.get('assigned_to'):
+            assigned_user = await db.users.find_one({"id": bug['assigned_to']}, {"_id": 0, "name": 1})
+            if assigned_user:
+                bug['assigned_to_name'] = assigned_user.get('name')
+    
+    return bugs
+
+@api_router.get("/bugs/{bug_id}", response_model=Bug)
+async def get_bug(bug_id: str, current_user: User = Depends(get_current_user)):
+    bug_doc = await db.bugs.find_one({"id": bug_id}, {"_id": 0})
+    if not bug_doc:
+        raise HTTPException(status_code=404, detail="Bug not found")
+    
+    # Check access
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        project = await db.projects.find_one({"id": bug_doc['project_id']}, {"_id": 0})
+        if current_user.id not in project.get('team_members', []) and bug_doc['reported_by'] != current_user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to view this bug")
+    
+    if isinstance(bug_doc.get('created_at'), str):
+        bug_doc['created_at'] = datetime.fromisoformat(bug_doc['created_at'])
+    if bug_doc.get('resolved_at') and isinstance(bug_doc['resolved_at'], str):
+        bug_doc['resolved_at'] = datetime.fromisoformat(bug_doc['resolved_at'])
+    return Bug(**bug_doc)
+
+@api_router.put("/bugs/{bug_id}", response_model=Bug)
+async def update_bug(bug_id: str, updates: dict, current_user: User = Depends(get_current_user)):
+    bug_doc = await db.bugs.find_one({"id": bug_id}, {"_id": 0})
+    if not bug_doc:
+        raise HTTPException(status_code=404, detail="Bug not found")
+    
+    # Check access: CEO/Managers can update any bug
+    # Assigned user can update status (solved/not solved)
+    # QA tester who reported can update
+    can_update = False
+    if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        can_update = True
+    elif bug_doc.get('assigned_to') == current_user.id:
+        # Assigned user can only update status
+        if 'status' in updates:
+            can_update = True
+    elif bug_doc.get('reported_by') == current_user.id:
+        can_update = True
+    
+    if not can_update:
+        raise HTTPException(status_code=403, detail="Not authorized to update this bug")
+    
+    # If assigned user is updating status, validate the status values
+    if bug_doc.get('assigned_to') == current_user.id and 'status' in updates:
+        if updates['status'] not in ['resolved', 'open', 'in_progress']:
+            raise HTTPException(status_code=400, detail="Invalid status update")
+    
+    if updates.get('status') == 'resolved' and not bug_doc.get('resolved_at'):
+        updates['resolved_at'] = datetime.now(timezone.utc).isoformat()
+    elif updates.get('status') != 'resolved' and bug_doc.get('resolved_at'):
+        # If changing from resolved to something else, clear resolved_at
+        updates['resolved_at'] = None
+    
+    await db.bugs.update_one({"id": bug_id}, {"$set": updates})
+    bug_doc = await db.bugs.find_one({"id": bug_id}, {"_id": 0})
+    
+    if isinstance(bug_doc.get('created_at'), str):
+        bug_doc['created_at'] = datetime.fromisoformat(bug_doc['created_at'])
+    if bug_doc.get('resolved_at') and isinstance(bug_doc['resolved_at'], str):
+        bug_doc['resolved_at'] = datetime.fromisoformat(bug_doc['resolved_at'])
+    
+    # Notify QA tester if bug status changed
+    if 'status' in updates and bug_doc.get('reported_by'):
+        notification = {
+            "id": str(uuid.uuid4()),
+            "user_id": bug_doc['reported_by'],
+            "type": "bug_status_changed",
+            "title": "Bug Status Updated",
+            "message": f"Bug '{bug_doc['title']}' status changed to {updates['status']}",
+            "read": False,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.notifications.insert_one(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification
+        }, bug_doc['reported_by'])
+    
+    return Bug(**bug_doc)
+
+@api_router.delete("/bugs/{bug_id}")
+async def delete_bug(bug_id: str, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can delete bugs")
+    await db.bugs.delete_one({"id": bug_id})
+    return {"message": "Bug deleted successfully"}
+
+# ============== PAYROLL SYSTEM ==============
+
+@api_router.get("/payroll/users")
+async def get_payroll_users(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can access payroll")
+    
+    # Get all users except CEO
+    users = await db.users.find({
+        "role": {"$ne": UserRole.CEO},
+        "is_active": True
+    }, {"_id": 0}).to_list(1000)
+    
+    if not month:
+        month = datetime.now().strftime("%Y-%m")
+    
+    payroll_data = []
+    for user in users:
+        # Calculate hours for the month
+        timelogs = await db.timelogs.find({
+            "user_id": user['id'],
+            "created_at": {"$regex": f"^{month}"},
+            "status": "stopped"
+        }, {"_id": 0}).to_list(1000)
+        
+        approved_hours = sum(log.get('duration', 0) for log in timelogs if log.get('approval_status') == 'approved')
+        pending_hours = sum(log.get('duration', 0) for log in timelogs if log.get('approval_status') == 'pending')
+        
+        # Check for running timer and add to pending hours if same month
+        running_timer = await db.timelogs.find_one({"user_id": user['id'], "status": "running"}, {"_id": 0})
+        if running_timer and running_timer.get('created_at', '').startswith(month):
+            start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
+            if not start_time.tzinfo:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            running_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+            pending_hours += running_duration
+        
+        hourly_rate = user.get('hourly_rate', 0) or 0
+        salary = user.get('salary', 0) or 0
+        
+        # Calculate hourly rate from salary if not explicitly set
+        if not hourly_rate and salary:
+            # Parse month to get year and month
+            parsed_month = month.split('-')
+            year = int(parsed_month[0])
+            month_num = int(parsed_month[1])
+            
+            # Get working days using the existing endpoint logic
+            from calendar import monthrange
+            _, num_days = monthrange(year, month_num)
+            
+            # Calculate working days (excluding Sundays and holidays)
+            events = await db.calendar_events.find({
+                'date': {'$regex': f'^{month}'},
+                'event_type': {'$in': ['holiday', 'vacation']}
+            }, {"_id": 0}).to_list(length=None)
+            
+            event_dates = {event['date'] for event in events}
+            working_days = 0
+            
+            for day in range(1, num_days + 1):
+                date_obj = datetime(year, month_num, day)
+                date_str = f"{year}-{month_num:02d}-{day:02d}"
+                
+                # Only count if not Sunday and not a holiday event
+                if date_obj.weekday() != 6 and date_str not in event_dates:
+                    working_days += 1
+            
+            working_hours = working_days * 9
+            if working_hours > 0:
+                hourly_rate = salary / working_hours
+        
+        payroll_data.append({
+            "user_id": user['id'],
+            "user_name": user['name'],
+            "email": user['email'],
+            "role": user['role'],
+            "hourly_rate": round(hourly_rate, 2) if hourly_rate else 0,
+            "salary": salary,
+            "approved_hours": round(approved_hours, 2),
+            "pending_hours": round(pending_hours, 2),
+            "computed_salary": round(hourly_rate * approved_hours, 2) if hourly_rate and approved_hours else 0
+        })
+    
+    return payroll_data
+
+@api_router.get("/payroll/timesheet/{user_id}")
+async def get_user_timesheet(user_id: str, month: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can view timesheets")
+    
+    if not month:
+        month = datetime.now().strftime("%Y-%m")
+    
+    # Parse month to get date range
+    try:
+        year, month_num = map(int, month.split('-'))
+        start_of_month = datetime(year, month_num, 1, tzinfo=timezone.utc)
+        if month_num == 12:
+            end_of_month = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+        else:
+            end_of_month = datetime(year, month_num + 1, 1, tzinfo=timezone.utc)
+    except (ValueError, IndexError):
+        # Fallback to regex if month format is invalid
+        timelogs = await db.timelogs.find({
+            "user_id": user_id,
+            "created_at": {"$regex": f"^{month}"}
+        }, {"_id": 0}).sort("start_time", -1).to_list(1000)
+    else:
+        # Query by start_time range for more accurate results
+        timelogs = await db.timelogs.find({
+            "user_id": user_id,
+            "start_time": {
+                "$gte": start_of_month.isoformat(),
+                "$lt": end_of_month.isoformat()
+            }
+        }, {"_id": 0}).sort("start_time", -1).to_list(1000)
+    
+    # Process timelogs and include running timers if in current month
+    processed_logs = []
+    for log in timelogs:
+        # Convert datetime strings to datetime objects
+        if isinstance(log.get('start_time'), str):
+            log['start_time'] = datetime.fromisoformat(log['start_time'])
+            if not log['start_time'].tzinfo:
+                log['start_time'] = log['start_time'].replace(tzinfo=timezone.utc)
+        
+        if log.get('end_time') and isinstance(log['end_time'], str):
+            log['end_time'] = datetime.fromisoformat(log['end_time'])
+            if not log['end_time'].tzinfo:
+                log['end_time'] = log['end_time'].replace(tzinfo=timezone.utc)
+        elif log.get('status') == 'running':
+            # For running timers, calculate current duration
+            current_duration = (datetime.now(timezone.utc) - log['start_time']).total_seconds() / 3600
+            log['duration'] = current_duration
+        
+        if isinstance(log.get('created_at'), str):
+            log['created_at'] = datetime.fromisoformat(log['created_at'])
+
+        # Enrich with task, module, and project names for payroll timesheet
+        try:
+            # Task title/description
+            if log.get('task_id') and (not log.get('task_name') or not log.get('task_description')):
+                task_doc = await db.tasks.find_one({"id": log['task_id']}, {"_id": 0, "title": 1, "name": 1, "description": 1, "details": 1, "module_id": 1})
+                if task_doc:
+                    # Prefer title, but fall back to name
+                    log.setdefault('task_name', task_doc.get('title') or task_doc.get('name'))
+                    # Prefer description, fall back to details
+                    log.setdefault('task_description', task_doc.get('description') or task_doc.get('details'))
+                    if not log.get('module_id') and task_doc.get('module_id'):
+                        log['module_id'] = task_doc['module_id']
+
+            # Module name
+            if log.get('module_id') and not log.get('module_name'):
+                module_doc = await db.modules.find_one({"id": log['module_id']}, {"_id": 0, "name": 1, "project_id": 1})
+                if module_doc:
+                    log['module_name'] = module_doc.get('name')
+                    if not log.get('project_id') and module_doc.get('project_id'):
+                        log['project_id'] = module_doc['project_id']
+
+            # Project name
+            if log.get('project_id') and not log.get('project_name'):
+                project_doc = await db.projects.find_one({"id": log['project_id']}, {"_id": 0, "name": 1})
+                if project_doc:
+                    log['project_name'] = project_doc.get('name')
+        except Exception:
+            # Non-fatal enrichment failure should not break timesheet
+            pass
+
+        processed_logs.append(log)
+    
+    return processed_logs
+
+@api_router.put("/payroll/approve-timer/{timelog_id}")
+async def approve_timer(timelog_id: str, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can approve timers")
+    
+    # Get timelog to move hours from pending to consumed
+    timelog = await db.timelogs.find_one({"id": timelog_id}, {"_id": 0})
+    if not timelog:
+        raise HTTPException(status_code=404, detail="Timelog not found")
+    
+    duration = timelog.get('duration', 0)
+    module_id = timelog.get('module_id')
+    
+    # Update timelog approval status
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": {
+            "approval_status": "approved",
+            "approved_by": current_user.id,
+            "approved_at": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    
+    # Move hours from pending to consumed in module
+    if module_id and timelog.get('approval_status') == 'pending':
+        await db.modules.update_one(
+            {"id": module_id},
+            {
+                "$inc": {
+                    "pending_hours": -duration,
+                    "consumed_hours": duration
+                }
+            }
+        )
+    
+    # Log audit trail
+    audit = AuditLog(
+        event_type="timer-approved",
+        user_id=current_user.id,
+        performed_by=current_user.id,
+        details={"timelog_id": timelog_id, "duration": duration, "module_id": module_id}
+    )
+    await db.audit_logs.insert_one(audit.model_dump())
+    
+    return {"message": "Timer approved"}
+
+@api_router.put("/payroll/reject-timer/{timelog_id}")
+async def reject_timer(timelog_id: str, reason: str, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can reject timers")
+    
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": {
+            "approval_status": "rejected",
+            "approved_by": current_user.id,
+            "approved_at": datetime.now(timezone.utc).isoformat(),
+            "rejection_reason": reason
+        }}
+    )
+    
+    # Log audit trail
+    audit = AuditLog(
+        event_type="timer-rejected",
+        user_id=current_user.id,
+        performed_by=current_user.id,
+        details={"timelog_id": timelog_id, "reason": reason}
+    )
+    await db.audit_logs.insert_one(audit.model_dump())
+    
+    return {"message": "Timer rejected"}
+
+@api_router.post("/payroll/manual-adjustment")
+async def add_manual_adjustment(
+    user_id: str,
+    month: str,
+    hours: float,
+    reason: str,
+    current_user: User = Depends(get_current_user)
+):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can add manual adjustments")
+    
+    # Create a manual timelog entry
+    manual_log = TimeLog(
+        user_id=user_id,
+        project_id="manual-adjustment",
+        start_time=datetime.now(timezone.utc),
+        end_time=datetime.now(timezone.utc),
+        duration=hours,
+        status="stopped",
+        approval_status="approved",
+        approved_by=current_user.id,
+        stop_reason=f"manual-adjustment: {reason}"
+    )
+    doc = manual_log.model_dump()
+    doc['start_time'] = doc['start_time'].isoformat()
+    doc['end_time'] = doc['end_time'].isoformat()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.timelogs.insert_one(doc)
+    
+    # Log audit
+    audit = AuditLog(
+        event_type="manual-hours-adjustment",
+        user_id=user_id,
+        performed_by=current_user.id,
+        details={"month": month, "hours": hours, "reason": reason}
+    )
+    await db.audit_logs.insert_one(audit.model_dump())
+    
+    return {"message": "Manual adjustment added"}
+
+@api_router.get("/payroll/audit-log")
+async def get_payroll_audit_log(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can view audit logs")
+    
+    query = {"event_type": {"$in": ["timer-approved", "timer-rejected", "manual-hours-adjustment", "payroll-finalized"]}}
+    if month:
+        query["timestamp"] = {"$regex": f"^{month}"}
+    
+    logs = await db.audit_logs.find(query, {"_id": 0}).sort("timestamp", -1).to_list(1000)
+    return logs
+
+@api_router.put("/users/{user_id}/hourly-rate")
+async def update_hourly_rate(user_id: str, hourly_rate: float, current_user: User = Depends(get_current_user)):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can update hourly rates")
+    
+    await db.users.update_one({"id": user_id}, {"$set": {"hourly_rate": hourly_rate}})
+    return {"message": "Hourly rate updated"}
+
+# ============== AUTO-LOGOUT & ENHANCED LOGOUT ==============
+
+@api_router.post("/auth/logout")
+async def logout(current_user: User = Depends(get_current_user)):
+    # Auto-stop any running timers
+    running_timer = await db.timelogs.find_one({
+        "user_id": current_user.id,
+        "status": "running"
+    }, {"_id": 0})
+    
+    if running_timer:
+        start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
+        duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+        
+        await db.timelogs.update_one(
+            {"id": running_timer['id']},
+            {"$set": {
+                "status": "stopped",
+                "duration": duration,
+                "end_time": datetime.now(timezone.utc).isoformat(),
+                "stop_reason": "manual-logout",
+                "approval_status": "approved"  # Auto-approve manual logouts
+            }}
+        )
+    
+    # Log audit
+    audit = AuditLog(
+        event_type="manual-logout",
+        user_id=current_user.id,
+        details={"had_running_timer": bool(running_timer)}
+    )
+    await db.audit_logs.insert_one(audit.model_dump())
+    
+    return {"message": "Logged out successfully", "timer_stopped": bool(running_timer)}
+
+# ============== DIRECT MESSAGES ==============
+
+@api_router.post("/chat/dm")
+async def send_direct_message(
+    receiver_id: str = Form(...),
+    message_text: str = Form(default=""),
+    file: Optional[UploadFile] = File(None),
+    current_user: User = Depends(get_current_user)
+):
+    # Validate required fields
+    if not receiver_id or not receiver_id.strip():
+        raise HTTPException(status_code=422, detail="receiver_id is required")
+    
+    # Allow empty message_text if file is attached, otherwise require it
+    if not message_text and not file:
+        raise HTTPException(status_code=422, detail="message_text is required if no file is attached")
+    
+    attachments = []
+    if file:
+        # Keep original filename for chat files
+        original_filename = file.filename
+        file_ext = original_filename.split('.')[-1] if '.' in original_filename else ''
+        
+        # Generate unique filename with original name preserved
+        unique_filename = f"{uuid.uuid4()}-{original_filename}"
+        
+        # Use relative path for uploads (Windows compatible)
+        upload_dir = Path(__file__).parent / "uploads" / "chat_files"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        file_path = upload_dir / unique_filename
+        
+        async with aiofiles.open(str(file_path), 'wb') as f:
+            content = await file.read()
+            await f.write(content)
+        
+        # Store both unique filename (for server) and display name (for frontend)
+        attachments.append({
+            "filename": unique_filename,
+            "original_name": original_filename
+        })
+    
+    dm = DirectMessage(
+        sender_id=current_user.id,
+        receiver_id=receiver_id,
+        message_text=message_text,
+        attachments=attachments
+    )
+    doc = dm.model_dump()
+    doc['timestamp'] = doc['timestamp'].isoformat()
+    await db.direct_messages.insert_one(doc)
+    
+    # Create notification for receiver
+    notification = Notification(
+        user_id=receiver_id,
+        sender_id=current_user.id,
+        sender_name=current_user.name,
+        notification_type="dm",
+        message=f"New message from {current_user.name}",
+        reference_id=dm.id
+    )
+    notif_doc = notification.model_dump()
+    notif_doc['created_at'] = notif_doc['created_at'].isoformat()
+    await db.notifications.insert_one(notif_doc)
+    
+    # Send WebSocket notification
+    notif_doc_for_ws = notif_doc.copy()
+    if 'created_at' in notif_doc_for_ws:
+        if isinstance(notif_doc_for_ws['created_at'], datetime):
+            notif_doc_for_ws['created_at'] = notif_doc_for_ws['created_at'].isoformat()
+    
+    await manager.send_personal_message({
+        "type": "notification",
+        "notification": notif_doc_for_ws
+    }, receiver_id)
+    
+    return dm
+
+@api_router.get("/chat/dm/{other_user_id}")
+async def get_direct_messages(other_user_id: str, current_user: User = Depends(get_current_user)):
+    messages = await db.direct_messages.find({
+        "$or": [
+            {"sender_id": current_user.id, "receiver_id": other_user_id},
+            {"sender_id": other_user_id, "receiver_id": current_user.id}
+        ],
+        "is_deleted": False
+    }, {"_id": 0}).sort("timestamp", 1).to_list(1000)
+    
+    # Mark as read
+    await db.direct_messages.update_many(
+        {"sender_id": other_user_id, "receiver_id": current_user.id, "is_read": False},
+        {"$set": {"is_read": True, "read_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    
+    return messages
+
+@api_router.get("/chat/dm/conversations")
+async def get_dm_conversations(current_user: User = Depends(get_current_user)):
+    # Get unique users the current user has chatted with
+    pipeline = [
+        {"$match": {"$or": [{"sender_id": current_user.id}, {"receiver_id": current_user.id}]}},
+        {"$project": {"other_user": {"$cond": [{"$eq": ["$sender_id", current_user.id]}, "$receiver_id", "$sender_id"]}, "timestamp": 1}},
+        {"$sort": {"timestamp": -1}},
+        {"$group": {"_id": "$other_user", "last_message_time": {"$first": "$timestamp"}}}
+    ]
+    conversations = await db.direct_messages.aggregate(pipeline).to_list(100)
+    
+    # Get user details
+    result = []
+    for conv in conversations:
+        user = await db.users.find_one({"id": conv['_id']}, {"_id": 0, "password": 0})
+        if user:
+            result.append({
+                "user_id": user['id'],
+                "user_name": user['name'],
+                "last_message_time": conv['last_message_time']
+            })
+    
+    return result
+
+# ============== CHAT GROUPS ==============
+
+@api_router.post("/chat/groups")
+async def create_group(name: str, description: str, member_ids: List[str], current_user: User = Depends(get_current_user)):
+    group = ChatGroup(
+        name=name,
+        description=description,
+        created_by=current_user.id,
+        admins=[current_user.id],
+        members=list(set(member_ids + [current_user.id]))
+    )
+    doc = group.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.chat_groups.insert_one(doc)
+    return group
+
+@api_router.get("/chat/groups")
+async def get_user_groups(current_user: User = Depends(get_current_user)):
+    groups = await db.chat_groups.find({"members": current_user.id}, {"_id": 0}).to_list(1000)
+    return groups
+
+@api_router.post("/chat/groups/{group_id}/messages")
+async def send_group_message(
+    group_id: str,
+    message_text: str = Form(...),
+    file: Optional[UploadFile] = File(None),
+    current_user: User = Depends(get_current_user)
+):
+    # Check if user is member
+    group = await db.chat_groups.find_one({"id": group_id}, {"_id": 0})
+    if not group or current_user.id not in group['members']:
+        raise HTTPException(status_code=403, detail="Not a member of this group")
+    
+    attachments = []
+    if file:
+        file_ext = file.filename.split('.')[-1]
+        filename = f"{uuid.uuid4()}.{file_ext}"
+        file_path = f"/app/backend/uploads/chat_files/{filename}"
+        async with aiofiles.open(file_path, 'wb') as f:
+            content = await file.read()
+            await f.write(content)
+        attachments.append(filename)
+    
+    message = GroupMessage(
+        group_id=group_id,
+        sender_id=current_user.id,
+        sender_name=current_user.name,
+        message_text=message_text,
+        attachments=attachments
+    )
+    doc = message.model_dump()
+    doc['timestamp'] = doc['timestamp'].isoformat()
+    await db.group_messages.insert_one(doc)
+    
+    # Send notifications to all group members except sender
+    for member_id in group['members']:
+        if member_id != current_user.id:
+            notification = Notification(
+                user_id=member_id,
+                sender_id=current_user.id,
+                sender_name=current_user.name,
+                notification_type="group_message",
+                message=f"{current_user.name} in {group['name']}: {message_text[:50]}",
+                reference_id=group_id
+            )
+            notif_doc = notification.model_dump()
+            notif_doc['created_at'] = notif_doc['created_at'].isoformat()
+            await db.notifications.insert_one(notif_doc)
+            
+            # Send WebSocket notification
+            await manager.send_personal_message({
+                "type": "notification",
+                "notification": notification.model_dump(mode='json')
+            }, member_id)
+    
+    return message
+
+@api_router.get("/chat/groups/{group_id}/messages")
+async def get_group_messages(group_id: str, current_user: User = Depends(get_current_user)):
+    # Check membership
+    group = await db.chat_groups.find_one({"id": group_id}, {"_id": 0})
+    if not group or current_user.id not in group['members']:
+        raise HTTPException(status_code=403, detail="Not a member of this group")
+    
+    messages = await db.group_messages.find({"group_id": group_id, "is_deleted": False}, {"_id": 0}).sort("timestamp", 1).to_list(1000)
+    return messages
+
+@api_router.post("/chat/groups/{group_id}/add-member")
+async def add_group_member(group_id: str, user_id: str, current_user: User = Depends(get_current_user)):
+    group = await db.chat_groups.find_one({"id": group_id}, {"_id": 0})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+    
+    if current_user.id not in group['admins']:
+        raise HTTPException(status_code=403, detail="Only admins can add members")
+    
+    if user_id not in group['members']:
+        await db.chat_groups.update_one({"id": group_id}, {"$push": {"members": user_id}})
+    
+    return {"message": "Member added"}
+
+@api_router.post("/chat/groups/{group_id}/remove-member")
+async def remove_group_member(group_id: str, user_id: str, current_user: User = Depends(get_current_user)):
+    group = await db.chat_groups.find_one({"id": group_id}, {"_id": 0})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+    
+    if current_user.id not in group['admins']:
+        raise HTTPException(status_code=403, detail="Only admins can remove members")
+    
+    await db.chat_groups.update_one({"id": group_id}, {"$pull": {"members": user_id}})
+    return {"message": "Member removed"}
+
+# ============== STREAM PERMISSIONS ==============
+
+@api_router.post("/chat/streams/{stream_id}/add-user")
+async def add_stream_user(stream_id: str, user_id: str, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can manage stream membership")
+    
+    stream = await db.chat_streams.find_one({"id": stream_id}, {"_id": 0})
+    if not stream:
+        raise HTTPException(status_code=404, detail="Stream not found")
+    
+    if user_id not in stream['members']:
+        await db.chat_streams.update_one({"id": stream_id}, {"$push": {"members": user_id}})
+    
+    return {"message": "User added to stream"}
+
+@api_router.post("/chat/streams/{stream_id}/remove-user")
+async def remove_stream_user(stream_id: str, user_id: str, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can manage stream membership")
+    
+    await db.chat_streams.update_one({"id": stream_id}, {"$pull": {"members": user_id}})
+    return {"message": "User removed from stream"}
+
+# ============== NOTIFICATIONS ==============
+
+@api_router.get("/notifications")
+async def get_notifications(current_user: User = Depends(get_current_user)):
+    notifications = await db.notifications.find({
+        "user_id": current_user.id
+    }, {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    
+    for notif in notifications:
+        if isinstance(notif.get('created_at'), str):
+            notif['created_at'] = datetime.fromisoformat(notif['created_at'])
+    
+    return notifications
+
+@api_router.get("/notifications/unread-count")
+async def get_unread_count(current_user: User = Depends(get_current_user)):
+    count = await db.notifications.count_documents({
+        "user_id": current_user.id,
+        "is_read": False
+    })
+    return {"count": count}
+
+@api_router.put("/notifications/{notification_id}/read")
+async def mark_notification_read(notification_id: str, current_user: User = Depends(get_current_user)):
+    await db.notifications.update_one(
+        {"id": notification_id, "user_id": current_user.id},
+        {"$set": {"is_read": True}}
+    )
+    return {"message": "Notification marked as read"}
+
+@api_router.put("/notifications/mark-all-read")
+async def mark_all_read(current_user: User = Depends(get_current_user)):
+    await db.notifications.update_many(
+        {"user_id": current_user.id, "is_read": False},
+        {"$set": {"is_read": True}}
+    )
+    return {"message": "All notifications marked as read"}
+
+# ============== HOURS-FIRST PROJECT MODEL ==============
+
+@api_router.post("/projects/hours-first", response_model=Project)
+async def create_hours_first_project(name: str, description: str, current_user: User = Depends(get_current_user)):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can create projects")
+    
+    project = Project(
+        name=name,
+        description=description,
+        created_by=current_user.id,
+        team_members=[],
+        budget=0
+    )
+    doc = project.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.projects.insert_one(doc)
+    
+    return project
+
+@api_router.post("/modules/hours-first")
+async def create_hours_first_module(
+    project_id: str,
+    name: str,
+    description: str,
+    allocated_hours: float,
+    assigned_to: str,
+    current_user: User = Depends(get_current_user)
+):
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can create modules")
+    
+    module = Module(
+        project_id=project_id,
+        name=name,
+        description=description,
+        allocated_hours=allocated_hours,
+        assigned_to=assigned_to
+    )
+    doc = module.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    await db.modules.insert_one(doc)
+    
+    # Add user to project team if not already
+    await db.projects.update_one(
+        {"id": project_id},
+        {"$addToSet": {"team_members": assigned_to}}
+    )
+    
+    return module
+
+@api_router.get("/modules/my-modules")
+async def get_my_modules(current_user: User = Depends(get_current_user)):
+    modules = await db.modules.find({"assigned_to": current_user.id}, {"_id": 0}).to_list(1000)
+    
+    # Get running timer duration if exists
+    running_timer = await db.timelogs.find_one({"user_id": current_user.id, "status": "running"}, {"_id": 0})
+    running_duration = 0
+    running_module_id = None
+    
+    if running_timer and running_timer.get('start_time'):
+        start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
+        if not start_time.tzinfo:
+            start_time = start_time.replace(tzinfo=timezone.utc)
+        running_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+        running_module_id = running_timer.get('module_id')
+    
+    # Calculate remaining hours for each module
+    for module in modules:
+        # Add running timer duration to pending hours if this is the active module
+        effective_pending = module['pending_hours']
+        if running_module_id == module['id']:
+            effective_pending += running_duration
+        
+        remaining = module['allocated_hours'] - module['consumed_hours'] - effective_pending
+        module['remaining_hours'] = max(0, remaining)
+        module['display_pending_hours'] = round(effective_pending, 2)  # Show running timer in display
+        
+        # Get project name
+        project = await db.projects.find_one({"id": module['project_id']}, {"_id": 0})
+        module['project_name'] = project['name'] if project else "Unknown"
+    
+    return modules
+
+@api_router.get("/modules/{module_id}/can-start-timer")
+async def can_start_timer_on_module(module_id: str, current_user: User = Depends(get_current_user)):
+    module = await db.modules.find_one({"id": module_id}, {"_id": 0})
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    
+    if module['assigned_to'] != current_user.id:
+        raise HTTPException(status_code=403, detail="Module not assigned to you")
+    
+    remaining = module['allocated_hours'] - module['consumed_hours'] - module['pending_hours']
+    
+    # Check for pending estimation request
+    pending_request = await db.estimation_requests.find_one({
+        "module_id": module_id,
+        "user_id": current_user.id,
+        "status": "pending"
+    }, {"_id": 0})
+    
+    # Can start if has remaining hours, even with pending request
+    # Only block if no remaining hours AND has pending request
+    can_start = remaining > 0
+    reason = None
+    
+    if remaining <= 0:
+        if pending_request:
+            reason = "Cannot start timer. You have a pending estimation request for this module and no remaining hours available"
+        else:
+            reason = "No hours remaining"
+    
+    return {
+        "can_start": can_start,
+        "remaining_hours": max(0, remaining),
+        "reason": reason
+    }
+
+# ============== WEBSOCKET ==============
+
+@app.websocket("/ws/{user_id}")
+async def websocket_endpoint(websocket: WebSocket, user_id: str):
+    await manager.connect(websocket, user_id)
+    try:
+        while True:
+            data = await websocket.receive_json()
+            
+            if data['type'] == 'typing':
+                await manager.broadcast({
+                    "type": "typing",
+                    "user_id": user_id,
+                    "stream_id": data.get('stream_id'),
+                    "topic": data.get('topic')
+                }, exclude_user=user_id)
+            
+            elif data['type'] == 'presence':
+                manager.user_presence[user_id] = data['status']
+                await manager.broadcast_presence(user_id, data['status'])
+    
+    except WebSocketDisconnect:
+        manager.disconnect(user_id)
+        await manager.broadcast_presence(user_id, "offline")
+
+# ============== STARTUP EVENT ==============
+
+@app.on_event("startup")
+async def startup_event():
+    await init_ceo_user()
+    
+    # Start the scheduler
+    scheduler.start()
+    
+    # Schedule auto-logout at midnight IST (00:00 IST = 18:30 UTC previous day)
+    # IST is UTC+5:30, so midnight IST is 18:30 UTC
+    scheduler.add_job(
+        auto_logout_at_midnight,
+        CronTrigger(hour=18, minute=30, timezone=pytz.UTC),
+        id='auto_logout_midnight',
+        replace_existing=True
+    )
+    
+    logger.info("Scheduler started. Auto-logout scheduled for midnight IST (18:30 UTC)")
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Include router
+app.include_router(api_router)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    scheduler.shutdown()
+    client.close()
