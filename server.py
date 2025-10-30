@@ -3118,6 +3118,37 @@ logger = logging.getLogger(__name__)
 # Include router
 app.include_router(api_router)
 
+# --- Health Check ---
+@app.get("/healthz")
+async def health_check():
+    return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+
+# --- Dashboard Stats ---
+@app.get("/dashboard/stats")
+async def dashboard_stats():
+    # Replace with real logic later
+    return {
+        "total_users": 1,
+        "active_users": 1,
+        "projects": 0,
+        "tasks_completed": 0
+    }
+
+# --- Active Time Logs ---
+@app.get("/timelogs/active")
+async def active_timelogs():
+    # Replace with real database query later
+    return {"active_timelogs": []}
+
+# --- Notifications ---
+@app.get("/notifications")
+async def get_notifications():
+    return {"notifications": []}
+
+@app.get("/notifications/unread-count")
+async def unread_count():
+    return {"unread_count": 0}
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
     scheduler.shutdown()
