@@ -3,6 +3,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+import certifi
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from datetime import datetime, timezone, timedelta
@@ -17,6 +18,8 @@ import uuid
 import aiofiles
 import json
 import pytz
+
+from db import db
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -40,7 +43,8 @@ try:
         tlsAllowInvalidCertificates=False,  # Validate certificates
         tlsAllowInvalidHostnames=False,  # Validate hostnames
         retryWrites=True,  # Enable retryable writes
-        w='majority'  # Write concern
+        w='majority' , # Write concern
+        tlsCAFile=certifi.where()
     )
     db = client[os.environ.get('DB_NAME', 'bitai')]
 except Exception as e:
