@@ -66,7 +66,7 @@ security = HTTPBearer()
 app = FastAPI()
 
 # CORS configuration - Add middleware BEFORE routes
-cors_origins = os.environ.get('CORS_ORIGINS', 'http://localhost:3000,http://localhost:3001').split(',')
+cors_origins = os.environ.get('CORS_ORIGINS', 'https://bitaiinfotech.com,http://localhost:3000,http://localhost:3001').split(',')
 if cors_origins == ['*']:
     allow_origins = ["*"]
 else:
@@ -84,46 +84,50 @@ app.add_middleware(
 
 api_router = APIRouter(prefix="/api")
 
-# --- Health check route (used by frontend/monitoring) ---
+# ---------- HEALTH ----------
 @app.get("/healthz")
 async def healthz() -> Dict[str, Any]:
     return {"ok": True, "ts": datetime.utcnow().isoformat()}
 
-# --- Timelog: active timer placeholder ---
+# ---------- ACTIVE TIMER (stub) ----------
 @app.get("/timelogs/active")
 async def timelog_active() -> Dict[str, Any]:
-    # No active timer by default; change when you implement the feature
+    # Frontend expects a shape like this. Update when you implement real timers.
     return {"active": False, "timelog": None}
 
-# --- Notifications placeholders (avoid 404s, safe default) ---
+# ---------- NOTIFICATIONS (stubs) ----------
 @app.get("/notifications")
 async def notifications_list() -> Dict[str, Any]:
+    # Return empty list for now so UI doesn’t 404
     return {"items": []}
 
 @app.get("/notifications/unread-count")
 async def notifications_unread() -> Dict[str, int]:
+    # Zero unread by default
     return {"count": 0}
 
-# --- Dashboard stats placeholder (safe best-effort counts) ---
+# ---------- DASHBOARD STATS (this fixes your crash) ----------
 @app.get("/dashboard/stats")
 async def dashboard_stats() -> Dict[str, Any]:
+    # Adjust collection names if yours are different
     try:
-        users = await db["users"].count_documents({})
+        total_users = await db["users"].count_documents({})
     except Exception:
-        users = 0
+        total_users = 0
     try:
-        projects = await db["projects"].count_documents({})
+        total_projects = await db["projects"].count_documents({})
     except Exception:
-        projects = 0
+        total_projects = 0
     try:
-        events = await db["calendar_events"].count_documents({})
+        total_events = await db["calendar_events"].count_documents({})
     except Exception:
-        events = 0
+        total_events = 0
 
+    # Your frontend expects these exact keys:
     return {
-        "users": users,
-        "projects": projects,
-        "events": events,
+        "total_users": total_users,
+        "total_projects": total_projects,
+        "total_events": total_events,
         "generated_at": datetime.utcnow().isoformat(),
     }
 # WebSocket connection manager
