@@ -272,10 +272,11 @@ async def auto_logout_at_midnight():
             }
             await db.notifications.insert_one(notification)
             
-            # Send real-time notification via WebSocket
+            # Send real-time notification via WebSocket (clean ObjectId)
+            notification_clean = clean_for_websocket(notification)
             await manager.send_personal_message({
                 "type": "notification",
-                "data": notification
+                "data": notification_clean
             }, log['user_id'])
         
         logger.info(f"Auto-logout completed. Stopped {len(running_logs)} running timers.")
@@ -1172,9 +1173,10 @@ async def request_more_hours(
             
             # Send real-time notification via WebSocket (non-blocking)
             try:
+                notification_clean = clean_for_websocket(notification)
                 await manager.send_personal_message({
                     "type": "notification",
-                    "data": notification
+                    "data": notification_clean
                 }, manager_user['id'])
             except Exception as e:
                 logger.warning(f"Failed to send WebSocket notification to {manager_user['id']}: {str(e)}")
@@ -1294,9 +1296,10 @@ async def approve_estimation_request(
     }
     await db.notifications.insert_one(notification)
     
+    notification_clean = clean_for_websocket(notification)
     await manager.send_personal_message({
         "type": "notification",
-        "data": notification
+        "data": notification_clean
     }, request_doc['user_id'])
     
     return {"message": "Request approved successfully", "new_allocated_hours": new_allocated_hours}
@@ -1344,9 +1347,10 @@ async def reject_estimation_request(
     }
     await db.notifications.insert_one(notification)
     
+    notification_clean = clean_for_websocket(notification)
     await manager.send_personal_message({
         "type": "notification",
-        "data": notification
+        "data": notification_clean
     }, request_doc['user_id'])
     
     return {"message": "Request rejected successfully"}
@@ -1985,11 +1989,12 @@ async def send_message(
                 notif_doc['created_at'] = notif_doc['created_at'].isoformat()
                 await db.notifications.insert_one(notif_doc)
                 
-                # Send WebSocket notification
+                # Send WebSocket notification (clean ObjectId)
                 notif_for_ws = notification.model_dump(mode='json')
                 if 'created_at' in notif_for_ws and isinstance(notif_for_ws['created_at'], datetime):
                     notif_for_ws['created_at'] = notif_for_ws['created_at'].isoformat()
                 
+                notif_for_ws = clean_for_websocket(notif_for_ws)
                 await manager.send_personal_message({
                     "type": "notification",
                     "data": notif_for_ws
@@ -2056,7 +2061,21 @@ async def get_chat_file(filename: str):
     file_path = Path(__file__).parent / "uploads" / "chat_files" / filename
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(str(file_path))
+    
+    # Extract original filename from UUID-filename format
+    # Format: "uuid-originalname.ext" → "originalname.ext"
+    original_name = filename
+    if '-' in filename:
+        parts = filename.split('-', 1)  # Split only on first hyphen
+        if len(parts) > 1:
+            original_name = parts[1]  # Get everything after UUID-
+    
+    # Return file with original filename for download
+    return FileResponse(
+        str(file_path),
+        filename=original_name,  # This sets the download filename
+        media_type='application/octet-stream'
+    )
 
 # ============== DASHBOARD STATS ==============
 
@@ -2378,9 +2397,12 @@ async def create_bug(
             "created_at": datetime.now(timezone.utc).isoformat()
         }
         await db.notifications.insert_one(notification)
+        
+        # Clean notification for WebSocket (remove _id added by MongoDB)
+        notification_clean = clean_for_websocket(notification)
         await manager.send_personal_message({
             "type": "notification",
-            "notification": notification
+            "data": notification_clean
         }, assigned_to)
     
     return bug
@@ -2492,9 +2514,11 @@ async def update_bug(bug_id: str, updates: dict, current_user: User = Depends(ge
             "created_at": datetime.now(timezone.utc).isoformat()
         }
         await db.notifications.insert_one(notification)
+        
+        notification_clean = clean_for_websocket(notification)
         await manager.send_personal_message({
             "type": "notification",
-            "data": notification
+            "data": notification_clean
         }, bug_doc['reported_by'])
     
     return Bug(**bug_doc)
@@ -3056,10 +3080,11 @@ async def send_group_message(
             notif_doc['created_at'] = notif_doc['created_at'].isoformat()
             await db.notifications.insert_one(notif_doc)
             
-            # Send WebSocket notification
+            # Send WebSocket notification (clean ObjectId)
+            notif_clean = clean_for_websocket(notification.model_dump(mode='json'))
             await manager.send_personal_message({
                 "type": "notification",
-                "notification": notification.model_dump(mode='json')
+                "data": notif_clean
             }, member_id)
     
     return message
