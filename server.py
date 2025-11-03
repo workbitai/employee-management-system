@@ -186,6 +186,22 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
+# Helper function to clean data for WebSocket JSON serialization
+def clean_for_websocket(data: dict) -> dict:
+    """Remove MongoDB ObjectId and convert datetime objects for JSON serialization"""
+    cleaned = data.copy()
+    
+    # Remove _id field (MongoDB ObjectId causes JSON serialization error)
+    if '_id' in cleaned:
+        del cleaned['_id']
+    
+    # Convert datetime objects to ISO strings
+    for key, value in cleaned.items():
+        if isinstance(value, datetime):
+            cleaned[key] = value.isoformat()
+    
+    return cleaned
+
 # Initialize scheduler
 scheduler = AsyncIOScheduler()
 
@@ -2894,11 +2910,8 @@ async def send_direct_message(
     notif_doc['created_at'] = notif_doc['created_at'].isoformat()
     await db.notifications.insert_one(notif_doc)
     
-    # Send WebSocket notification
-    notif_doc_for_ws = notif_doc.copy()
-    if 'created_at' in notif_doc_for_ws:
-        if isinstance(notif_doc_for_ws['created_at'], datetime):
-            notif_doc_for_ws['created_at'] = notif_doc_for_ws['created_at'].isoformat()
+    # Send WebSocket notification (clean data to avoid ObjectId serialization error)
+    notif_doc_for_ws = clean_for_websocket(notif_doc)
     
     print(f"📤 Sending notification to {receiver_id}")
     await manager.send_personal_message({
@@ -2906,10 +2919,10 @@ async def send_direct_message(
         "data": notif_doc_for_ws
     }, receiver_id)
     
-    # Send WebSocket message for real-time chat update
-    dm_for_ws = doc.copy()
+    # Send WebSocket message for real-time chat update (clean data)
+    dm_for_ws = clean_for_websocket(doc)
+    
     print(f"📤 Sending dm_message to receiver: {receiver_id}")
-    print(f"📤 Message data: {dm_for_ws}")
     await manager.send_personal_message({
         "type": "dm_message",
         "message": dm_for_ws
