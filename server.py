@@ -389,6 +389,7 @@ class DailyReport(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
+    user_name: Optional[str] = None  # Added to show who submitted the report
     date: datetime
     work_summary: str
     hours_worked: float
@@ -3220,14 +3221,19 @@ async def forward_dm(
 async def get_dm_conversations(current_user: User = Depends(get_current_user)):
     # Get unique users the current user has chatted with
     pipeline = [
-        {"$match": {"$or": [{"sender_id": current_user.id}, {"receiver_id": current_user.id}]}},
-        {"$project": {"other_user": {"$cond": [{"$eq": ["$sender_id", current_user.id]}, "$receiver_id", "$sender_id"]}, "timestamp": 1}},
+        {"$match": {"$or": [{"sender_id": current_user.id}, {"receiver_id": current_user.id}], "is_deleted": False}},
         {"$sort": {"timestamp": -1}},
-        {"$group": {"_id": "$other_user", "last_message_time": {"$first": "$timestamp"}}}
+        {"$group": {
+            "_id": {"$cond": [{"$eq": ["$sender_id", current_user.id]}, "$receiver_id", "$sender_id"]},
+            "last_message_time": {"$first": "$timestamp"},
+            "last_message_text": {"$first": "$message_text"},
+            "last_message_sender_id": {"$first": "$sender_id"},
+            "last_message_has_attachment": {"$first": {"$cond": [{"$gt": [{"$size": {"$ifNull": ["$attachments", []]}}, 0]}, True, False]}}
+        }}
     ]
     conversations = await db.direct_messages.aggregate(pipeline).to_list(100)
     
-    # Get user details and unread count
+    # Get user details, unread count, and last message sender name
     result = []
     for conv in conversations:
         user_doc = await db.users.find_one({"id": conv['_id']}, {"_id": 0, "password": 0})
@@ -3236,13 +3242,35 @@ async def get_dm_conversations(current_user: User = Depends(get_current_user)):
             unread_count = await db.direct_messages.count_documents({
                 "sender_id": conv['_id'],
                 "receiver_id": current_user.id,
-                "is_read": False
+                "is_read": False,
+                "is_deleted": False
             })
+            
+            # Get last message sender name
+            last_message_sender_name = None
+            if conv.get('last_message_sender_id'):
+                if conv['last_message_sender_id'] == current_user.id:
+                    last_message_sender_name = "You"
+                else:
+                    sender_doc = await db.users.find_one({"id": conv['last_message_sender_id']}, {"_id": 0, "name": 1})
+                    if sender_doc:
+                        last_message_sender_name = sender_doc['name']
+            
+            # Format last message text
+            last_msg_text = conv.get('last_message_text', '')
+            if not last_msg_text or not last_msg_text.strip():
+                # If no text but has attachment
+                if conv.get('last_message_has_attachment'):
+                    last_msg_text = "📎 File attachment"
+                else:
+                    last_msg_text = ""
             
             result.append({
                 "user_id": user_doc['id'],
                 "user_name": user_doc['name'],
                 "last_message_time": conv['last_message_time'],
+                "last_message_text": last_msg_text,
+                "last_message_sender": last_message_sender_name,
                 "unread_count": unread_count
             })
     
