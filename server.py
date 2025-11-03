@@ -2122,24 +2122,32 @@ async def react_to_message(message_id: str, reaction: dict, current_user: User =
 @api_router.get("/chat/files/{filename}")
 async def get_chat_file(filename: str):
     from fastapi.responses import FileResponse
+    import re
     # Use relative path for Windows compatibility
     file_path = Path(__file__).parent / "uploads" / "chat_files" / filename
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
     
     # Extract original filename from UUID-filename format
-    # Format: "uuid-originalname.ext" → "originalname.ext"
+    # Format: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx-originalname.ext" → "originalname.ext"
+    # UUID pattern: 8 hex digits, then 4 groups of (hyphen + 4 or 12 hex digits)
     original_name = filename
-    if '-' in filename:
-        parts = filename.split('-', 1)  # Split only on first hyphen
-        if len(parts) > 1:
-            original_name = parts[1]  # Get everything after UUID-
+    uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$'
+    match = re.match(uuid_pattern, filename, re.IGNORECASE)
+    if match:
+        original_name = match.group(1)  # Get everything after the UUID and hyphen
     
     # Return file with original filename for download
+    # Set explicit Content-Disposition header to ensure browser uses original filename
+    from fastapi import Response
+    headers = {
+        'Content-Disposition': f'attachment; filename="{original_name}"'
+    }
     return FileResponse(
         str(file_path),
         filename=original_name,  # This sets the download filename
-        media_type='application/octet-stream'
+        media_type='application/octet-stream',
+        headers=headers
     )
 
 # ============== DASHBOARD STATS ==============
