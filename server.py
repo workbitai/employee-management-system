@@ -159,9 +159,13 @@ class ConnectionManager:
     async def send_personal_message(self, message: dict, user_id: str):
         if user_id in self.active_connections:
             try:
+                print(f"✅ WebSocket: Sending message type '{message.get('type')}' to user {user_id}")
                 await self.active_connections[user_id].send_json(message)
-            except:
-                pass
+                print(f"✅ WebSocket: Message sent successfully to {user_id}")
+            except Exception as e:
+                print(f"❌ WebSocket: Failed to send to {user_id}: {str(e)}")
+        else:
+            print(f"⚠️  WebSocket: User {user_id} not connected (no active connection)")
 
     async def broadcast(self, message: dict, exclude_user: Optional[str] = None):
         for user_id, connection in self.active_connections.items():
@@ -2896,6 +2900,7 @@ async def send_direct_message(
         if isinstance(notif_doc_for_ws['created_at'], datetime):
             notif_doc_for_ws['created_at'] = notif_doc_for_ws['created_at'].isoformat()
     
+    print(f"📤 Sending notification to {receiver_id}")
     await manager.send_personal_message({
         "type": "notification",
         "data": notif_doc_for_ws
@@ -2903,12 +2908,15 @@ async def send_direct_message(
     
     # Send WebSocket message for real-time chat update
     dm_for_ws = doc.copy()
+    print(f"📤 Sending dm_message to receiver: {receiver_id}")
+    print(f"📤 Message data: {dm_for_ws}")
     await manager.send_personal_message({
         "type": "dm_message",
         "message": dm_for_ws
     }, receiver_id)
     
     # Also send to sender for their own message to appear
+    print(f"📤 Sending dm_message to sender: {current_user.id}")
     await manager.send_personal_message({
         "type": "dm_message",
         "message": dm_for_ws
@@ -2945,15 +2953,23 @@ async def get_dm_conversations(current_user: User = Depends(get_current_user)):
     ]
     conversations = await db.direct_messages.aggregate(pipeline).to_list(100)
     
-    # Get user details
+    # Get user details and unread count
     result = []
     for conv in conversations:
-        user = await db.users.find_one({"id": conv['_id']}, {"_id": 0, "password": 0})
-        if user:
+        user_doc = await db.users.find_one({"id": conv['_id']}, {"_id": 0, "password": 0})
+        if user_doc:
+            # Count unread messages from this user
+            unread_count = await db.direct_messages.count_documents({
+                "sender_id": conv['_id'],
+                "receiver_id": current_user.id,
+                "is_read": False
+            })
+            
             result.append({
-                "user_id": user['id'],
-                "user_name": user['name'],
-                "last_message_time": conv['last_message_time']
+                "user_id": user_doc['id'],
+                "user_name": user_doc['name'],
+                "last_message_time": conv['last_message_time'],
+                "unread_count": unread_count
             })
     
     return result
