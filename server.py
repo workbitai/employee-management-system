@@ -1738,6 +1738,142 @@ async def get_attendance(user_id: Optional[str] = None, current_user: User = Dep
         # Date remains as string (YYYY-MM-DD) for easy comparison
     return attendance_list
 
+# ============== USER ACTIVITY DASHBOARD (CEO) ==============
+
+@api_router.get("/users/activity/summary")
+async def get_user_activity_summary(current_user: User = Depends(get_current_user)):
+    """Get all users with their today's activity summary (CEO only)"""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Access denied")
+    
+    # Get all active users
+    users = await db.users.find({"is_active": True}, {"_id": 0}).to_list(1000)
+    
+    today = datetime.now(timezone.utc).date().isoformat()
+    
+    user_summaries = []
+    for user_doc in users:
+        # Get today's attendance
+        attendance = await db.attendance.find_one({
+            "user_id": user_doc['id'],
+            "date": today
+        }, {"_id": 0})
+        
+        # Get today's timer logs
+        timelogs = await db.timelogs.find({
+            "user_id": user_doc['id'],
+            "start_time": {"$regex": f"^{today}"}
+        }, {"_id": 0}).to_list(1000)
+        
+        total_hours = sum(log.get('duration', 0.0) for log in timelogs if log.get('duration'))
+        
+        user_summaries.append({
+            "user_id": user_doc['id'],
+            "name": user_doc['name'],
+            "email": user_doc['email'],
+            "role": user_doc['role'],
+            "department": user_doc.get('department'),
+            "is_checked_in": attendance is not None,
+            "check_in_time": attendance.get('check_in') if attendance else None,
+            "check_out_time": attendance.get('check_out') if attendance else None,
+            "total_hours_today": round(total_hours, 2),
+            "active_tasks": len([log for log in timelogs if log.get('status') == 'running'])
+        })
+    
+    return user_summaries
+
+@api_router.get("/users/{user_id}/activity")
+async def get_user_activity_detail(
+    user_id: str,
+    date: Optional[str] = None,
+    current_user: User = Depends(get_current_user)
+):
+    """Get detailed activity for a specific user on a specific date (CEO only)"""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Access denied")
+    
+    # Get user info
+    user_doc = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Default to today if no date provided
+    target_date = date if date else datetime.now(timezone.utc).date().isoformat()
+    
+    # Get attendance for the date
+    attendance = await db.attendance.find_one({
+        "user_id": user_id,
+        "date": target_date
+    }, {"_id": 0})
+    
+    # Get all timelogs for the date
+    timelogs = await db.timelogs.find({
+        "user_id": user_id,
+        "start_time": {"$regex": f"^{target_date}"}
+    }, {"_id": 0}).sort("start_time", -1).to_list(1000)
+    
+    # Enrich timelogs with task/project/module names
+    enriched_logs = []
+    for log in timelogs:
+        task_name = "Unknown Task"
+        project_name = None
+        module_name = None
+        
+        if log.get('task_id'):
+            task = await db.tasks.find_one({"id": log['task_id']}, {"_id": 0})
+            if task:
+                task_name = task.get('title', task.get('name', 'Unknown Task'))
+                
+                if task.get('project_id'):
+                    project = await db.projects.find_one({"id": task['project_id']}, {"_id": 0})
+                    if project:
+                        project_name = project['name']
+                
+                if task.get('module_id'):
+                    module = await db.modules.find_one({"id": task['module_id']}, {"_id": 0})
+                    if module:
+                        module_name = module['name']
+        
+        enriched_logs.append({
+            **log,
+            "task_name": task_name,
+            "project_name": project_name,
+            "module_name": module_name
+        })
+    
+    # Calculate total hours
+    total_hours = sum(log.get('duration', 0.0) for log in timelogs if log.get('duration'))
+    
+    # Calculate hours by status
+    approved_hours = sum(log.get('duration', 0.0) for log in timelogs 
+                        if log.get('approval_status') == 'approved')
+    pending_hours = sum(log.get('duration', 0.0) for log in timelogs 
+                       if log.get('approval_status') == 'pending')
+    
+    return {
+        "user": {
+            "id": user_doc['id'],
+            "name": user_doc['name'],
+            "email": user_doc['email'],
+            "role": user_doc['role'],
+            "department": user_doc.get('department')
+        },
+        "date": target_date,
+        "attendance": {
+            "check_in": attendance.get('check_in') if attendance else None,
+            "check_out": attendance.get('check_out') if attendance else None,
+            "total_hours": attendance.get('total_hours', 0) if attendance else 0,
+            "status": "Present" if attendance else "Absent"
+        },
+        "timer_summary": {
+            "total_hours": round(total_hours, 2),
+            "approved_hours": round(approved_hours, 2),
+            "pending_hours": round(pending_hours, 2),
+            "entries_count": len(timelogs)
+        },
+        "time_entries": enriched_logs
+    }
+
 # ============== CHAT STREAMS ==============
 
 @api_router.post("/chat/streams", response_model=ChatStream)
@@ -1821,16 +1957,26 @@ async def send_message(
                 await db.notifications.insert_one(notif_doc)
                 
                 # Send WebSocket notification
+                notif_for_ws = notification.model_dump(mode='json')
+                if 'created_at' in notif_for_ws and isinstance(notif_for_ws['created_at'], datetime):
+                    notif_for_ws['created_at'] = notif_for_ws['created_at'].isoformat()
+                
                 await manager.send_personal_message({
                     "type": "notification",
-                    "notification": notification.model_dump(mode='json')
+                    "data": notif_for_ws
                 }, member_id)
     
-    # Broadcast to WebSocket clients
-    await manager.broadcast({
-        "type": "new_message",
-        "message": message.model_dump(mode='json')
-    })
+    # Broadcast stream message to all stream members for real-time chat update
+    if stream:
+        msg_for_ws = message.model_dump(mode='json')
+        if 'timestamp' in msg_for_ws and isinstance(msg_for_ws['timestamp'], datetime):
+            msg_for_ws['timestamp'] = msg_for_ws['timestamp'].isoformat()
+            
+        for member_id in stream.get('members', []):
+            await manager.send_personal_message({
+                "type": "stream_message",
+                "message": msg_for_ws
+            }, member_id)
     
     return message
 
@@ -2195,25 +2341,39 @@ async def create_bug(
         notification = {
             "id": str(uuid.uuid4()),
             "user_id": assigned_to,
-            "type": "bug_assigned",
+            "notification_type": "bug_assigned",
             "title": "Bug Assigned to You",
             "message": f"A new bug '{title}' has been assigned to you",
-            "read": False,
+            "reference_id": bug.id,
+            "is_read": False,
             "created_at": datetime.now(timezone.utc).isoformat()
         }
         await db.notifications.insert_one(notification)
         await manager.send_personal_message({
             "type": "notification",
-            "data": notification
+            "notification": notification
         }, assigned_to)
     
     return bug
 
 @api_router.get("/bugs", response_model=List[Bug])
 async def get_bugs(project_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
-    # All users can see bugs now (changed from previous restriction)
-    # Filter by project if provided
+    """
+    Get bugs based on user role:
+    - CEO/Manager: See all bugs
+    - QA Tester: See all bugs (they report them)
+    - Developer/Designer/Others: Only see bugs assigned to them
+    """
+    # Base query with project filter if provided
     query = {"project_id": project_id} if project_id else {}
+    
+    # Filter based on role
+    if current_user.role in [UserRole.CEO, UserRole.MANAGER, 'qa_tester']:
+        # CEO, Manager, and QA Tester see all bugs
+        pass
+    else:
+        # Other users only see bugs assigned to them
+        query["assigned_to"] = current_user.id
     
     bugs = await db.bugs.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
     
@@ -2729,8 +2889,21 @@ async def send_direct_message(
     
     await manager.send_personal_message({
         "type": "notification",
-        "notification": notif_doc_for_ws
+        "data": notif_doc_for_ws
     }, receiver_id)
+    
+    # Send WebSocket message for real-time chat update
+    dm_for_ws = doc.copy()
+    await manager.send_personal_message({
+        "type": "dm_message",
+        "message": dm_for_ws
+    }, receiver_id)
+    
+    # Also send to sender for their own message to appear
+    await manager.send_personal_message({
+        "type": "dm_message",
+        "message": dm_for_ws
+    }, current_user.id)
     
     return dm
 
