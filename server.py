@@ -429,6 +429,12 @@ class ChatMessage(BaseModel):
     attachments: List[Any] = []  # Can store either string or dict with filename/original_name
     mentions: List[str] = []
     reactions: List[Dict[str, Any]] = []
+    read_by: List[str] = []  # List of user IDs who have read this message
+    reply_to: Optional[str] = None  # ID of message being replied to
+    reply_to_text: Optional[str] = None  # Preview of replied message text
+    reply_to_sender: Optional[str] = None  # Name of original sender
+    forwarded_from: Optional[str] = None  # ID of original message if forwarded
+    is_forwarded: bool = False
     edited_at: Optional[datetime] = None
     is_deleted: bool = False
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -460,6 +466,11 @@ class DirectMessage(BaseModel):
     attachments: List[Any] = []  # Can store either string or dict with filename/original_name
     is_read: bool = False
     read_at: Optional[datetime] = None
+    reply_to: Optional[str] = None  # ID of message being replied to
+    reply_to_text: Optional[str] = None  # Preview of replied message text
+    reply_to_sender: Optional[str] = None  # Name of original sender
+    forwarded_from: Optional[str] = None  # ID of original message if forwarded
+    is_forwarded: bool = False
     edited_at: Optional[datetime] = None
     is_deleted: bool = False
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -1993,6 +2004,8 @@ async def send_message(
     topic: str = Form(...),
     message_text: str = Form(...),
     mentions: str = Form("[]"),
+    reply_to: Optional[str] = Form(None),
+    forwarded_from: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
     current_user: User = Depends(get_current_user)
 ):
@@ -2021,6 +2034,15 @@ async def send_message(
             "original_name": original_filename
         })
     
+    # Handle reply_to - fetch original message preview
+    reply_to_text = None
+    reply_to_sender = None
+    if reply_to:
+        original_msg = await db.chat_messages.find_one({"id": reply_to}, {"_id": 0})
+        if original_msg:
+            reply_to_text = original_msg.get('message_text', '')[:100]  # First 100 chars
+            reply_to_sender = original_msg.get('sender_name', 'Unknown')
+    
     message = ChatMessage(
         stream_id=stream_id,
         topic=topic,
@@ -2028,7 +2050,12 @@ async def send_message(
         sender_name=current_user.name,
         message_text=message_text,
         attachments=attachments,
-        mentions=json.loads(mentions)
+        mentions=json.loads(mentions),
+        reply_to=reply_to,
+        reply_to_text=reply_to_text,
+        reply_to_sender=reply_to_sender,
+        forwarded_from=forwarded_from,
+        is_forwarded=bool(forwarded_from)
     )
     
     doc = message.model_dump()
@@ -2091,7 +2118,84 @@ async def get_messages(stream_id: str, topic: Optional[str] = None, current_user
             msg['timestamp'] = datetime.fromisoformat(msg['timestamp'])
         if msg.get('edited_at') and isinstance(msg['edited_at'], str):
             msg['edited_at'] = datetime.fromisoformat(msg['edited_at'])
+    # Auto-mark messages as read by current user
+    unread_messages = [msg['id'] for msg in messages if current_user.id not in msg.get('read_by', [])]
+    if unread_messages:
+        await db.chat_messages.update_many(
+            {"id": {"$in": unread_messages}},
+            {"$addToSet": {"read_by": current_user.id}}
+        )
+        # Update messages in memory
+        for msg in messages:
+            if msg['id'] in unread_messages:
+                if 'read_by' not in msg:
+                    msg['read_by'] = []
+                if current_user.id not in msg['read_by']:
+                    msg['read_by'].append(current_user.id)
+    
     return messages
+
+@api_router.post("/chat/messages/{message_id}/mark-read")
+async def mark_message_read(message_id: str, current_user: User = Depends(get_current_user)):
+    """Mark a specific message as read by current user"""
+    result = await db.chat_messages.update_one(
+        {"id": message_id},
+        {"$addToSet": {"read_by": current_user.id}}
+    )
+    
+    if result.modified_count > 0:
+        # Send WebSocket notification to sender about read status
+        message = await db.chat_messages.find_one({"id": message_id}, {"_id": 0})
+        if message:
+            await manager.send_personal_message({
+                "type": "message_read",
+                "message_id": message_id,
+                "read_by_id": current_user.id,
+                "read_by_name": current_user.name
+            }, message['sender_id'])
+    
+    return {"message": "Message marked as read"}
+
+@api_router.post("/chat/messages/{message_id}/forward")
+async def forward_message(
+    message_id: str,
+    target_stream_id: str = Form(...),
+    target_topic: str = Form(...),
+    current_user: User = Depends(get_current_user)
+):
+    """Forward a message to another stream/topic"""
+    # Get original message
+    original_msg = await db.chat_messages.find_one({"id": message_id}, {"_id": 0})
+    if not original_msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+    
+    # Create forwarded message
+    forwarded_msg = ChatMessage(
+        stream_id=target_stream_id,
+        topic=target_topic,
+        sender_id=current_user.id,
+        sender_name=current_user.name,
+        message_text=original_msg['message_text'],
+        attachments=original_msg.get('attachments', []),
+        forwarded_from=message_id,
+        is_forwarded=True
+    )
+    
+    doc = forwarded_msg.model_dump()
+    doc['timestamp'] = doc['timestamp'].isoformat()
+    await db.chat_messages.insert_one(doc)
+    
+    # Send WebSocket update
+    msg_for_ws = clean_for_websocket(doc)
+    stream = await db.chat_streams.find_one({"id": target_stream_id}, {"_id": 0})
+    if stream:
+        for member_id in stream.get('members', []):
+            await manager.send_personal_message({
+                "type": "chat_message",
+                "message": msg_for_ws
+            }, member_id)
+    
+    return forwarded_msg
 
 @api_router.get("/chat/messages/{stream_id}/topics")
 async def get_topics(stream_id: str, current_user: User = Depends(get_current_user)):
@@ -2949,6 +3053,8 @@ async def logout(current_user: User = Depends(get_current_user)):
 async def send_direct_message(
     receiver_id: str = Form(...),
     message_text: str = Form(default=""),
+    reply_to: Optional[str] = Form(None),
+    forwarded_from: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
     current_user: User = Depends(get_current_user)
 ):
@@ -2984,11 +3090,30 @@ async def send_direct_message(
             "original_name": original_filename
         })
     
+    # Handle reply_to - fetch original message preview
+    reply_to_text = None
+    reply_to_sender = None
+    if reply_to:
+        original_msg = await db.direct_messages.find_one({"id": reply_to}, {"_id": 0})
+        if original_msg:
+            reply_to_text = original_msg.get('message_text', '')[:100]  # First 100 chars
+            reply_to_sender = "You" if original_msg.get('sender_id') == current_user.id else "Them"
+            # Get sender name from user database
+            if original_msg.get('sender_id') != current_user.id:
+                sender_user = await db.users.find_one({"id": original_msg['sender_id']}, {"_id": 0, "name": 1})
+                if sender_user:
+                    reply_to_sender = sender_user['name']
+    
     dm = DirectMessage(
         sender_id=current_user.id,
         receiver_id=receiver_id,
         message_text=message_text,
-        attachments=attachments
+        attachments=attachments,
+        reply_to=reply_to,
+        reply_to_text=reply_to_text,
+        reply_to_sender=reply_to_sender,
+        forwarded_from=forwarded_from,
+        is_forwarded=bool(forwarded_from)
     )
     doc = dm.model_dump()
     doc['timestamp'] = doc['timestamp'].isoformat()
@@ -3051,6 +3176,45 @@ async def get_direct_messages(other_user_id: str, current_user: User = Depends(g
     )
     
     return messages
+
+@api_router.post("/chat/dm/{message_id}/forward")
+async def forward_dm(
+    message_id: str,
+    target_user_id: str = Form(...),
+    current_user: User = Depends(get_current_user)
+):
+    """Forward a DM to another user"""
+    # Get original message
+    original_msg = await db.direct_messages.find_one({"id": message_id}, {"_id": 0})
+    if not original_msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+    
+    # Create forwarded message
+    forwarded_dm = DirectMessage(
+        sender_id=current_user.id,
+        receiver_id=target_user_id,
+        message_text=original_msg['message_text'],
+        attachments=original_msg.get('attachments', []),
+        forwarded_from=message_id,
+        is_forwarded=True
+    )
+    
+    doc = forwarded_dm.model_dump()
+    doc['timestamp'] = doc['timestamp'].isoformat()
+    await db.direct_messages.insert_one(doc)
+    
+    # Send WebSocket update
+    dm_for_ws = clean_for_websocket(doc)
+    await manager.send_personal_message({
+        "type": "dm_message",
+        "message": dm_for_ws
+    }, target_user_id)
+    await manager.send_personal_message({
+        "type": "dm_message",
+        "message": dm_for_ws
+    }, current_user.id)
+    
+    return forwarded_dm
 
 @api_router.get("/chat/dm/conversations")
 async def get_dm_conversations(current_user: User = Depends(get_current_user)):
