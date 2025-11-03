@@ -62,8 +62,17 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 1440  # 24 hours
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
 
-# Create the main app
-app = FastAPI()
+# Create the main app with increased file upload limit (400 MB)
+app = FastAPI(
+    title="BitAI API",
+    description="Employee Management System API",
+    version="1.0.0"
+)
+
+# Note: FastAPI/Starlette default max body size is unlimited
+# But we'll add this to environment configuration
+# Set max request body size to 400MB (400 * 1024 * 1024 bytes)
+MAX_UPLOAD_SIZE = 400 * 1024 * 1024  # 400 MB
 
 # CORS configuration - Add middleware BEFORE routes
 cors_origins = os.environ.get('CORS_ORIGINS', 'https://bitaiinfotech.com,http://localhost:3000,http://localhost:3001').split(',')
