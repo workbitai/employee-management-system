@@ -1,0 +1,103 @@
+<analysis>
+The previous AI engineer successfully developed a Daily Reporting & Project Time Tracking System (v3.2) from scratch. Initial setup included a FastAPI backend with MongoDB, React frontend with Shadcn UI, and WebSocket for real-time features. Core functionalities like JWT authentication, user management, project/module tracking, daily reports, attendance, and a Zulip-style chat were implemented. The development process involved iterative fixes for UI issues like ResizeObserver errors and dropdown functionality. Significant feature enhancements were introduced, including a QA Tester role with bug reporting, a comprehensive payroll system (with monthly salary calculation and CEO view), and an hours-first project/module creation workflow with a detailed timer system. Chat notifications and an improved project creation flow were also added. The current state reflects a robust application, although some minor UI display issues and pending major feature implementations remain.
+</analysis>
+
+<product_requirements>
+The objective is a role-based Daily Reporting & Project Time Tracking System (v3.2) for Developers, Designers, Team Leads (TL), Managers, and CEOs, to track work hours, project progress, salary, and approvals, integrated with a real-time team chat.
+
+**Core Features Implemented:**
+1.  **User Authentication**: JWT username/password login.
+2.  **File Storage**: Local disk storage for chat attachments and reports.
+3.  **Real-time Communication**: Python-based WebSocket using FastAPI.
+4.  **UI Branding**: Uses BitAI Infotech logo and deep navy blue theme.
+5.  **User Management**: CRUD for users (Developer, Designer, TL, Manager, CEO, QA Tester). CEO can edit user salaries.
+6.  **Project & Module Management (Hours-first model)**: Projects only need name/description. Modules include name, description, total allocated hours, and a single assigned user. Timer reduces module's remaining hours, with safeguards against starting timers on completed modules.
+7.  **Global Timer**: Project → Module → Task selection workflow.
+8.  **Daily Reports & Attendance**: System tracks login/logout times automatically. Timer entries are recorded in the reporting page.
+9.  **Payroll System (CEO View)**: Paginated list of all users (except CEO) with hourly rate (calculated from monthly salary, working days), total completed hours, computed salary, and links to timesheets. Includes month filter, CSV/Excel export, timer approval/rejection, manual hour adjustment, and audit trail.
+10. **Chat System (Zulip-style)**: Global access, streams (Project, Team, Department, Organization), topics, threaded messages, real-time updates. Supports text, file sharing, mentions, reactions, edit/delete own message, search. Includes one-to-one DMs and WhatsApp-style groups. Notifications for new messages and mentions. Stream/Group creation and membership management with role-based permissions.
+11. **Bug Reporting**: QA Tester role can report bugs with description and screenshots. Bugs visible to assigned project members, manager, and CEO with notifications.
+12. **Auto-Logout & Pending Timers**: Auto-stop running timer on manual logout. Auto-logout at 00:00 IST for active sessions, marking timers as pending for CEO/PM approval. Audit logs.
+13. **Dashboard Calendar**: A calendar view on the dashboard showing working days, weekends, and CEO-added events/vacations with descriptions. These dates are excluded from monthly working day calculations.
+14. **More Estimation Request System**: Developers can request additional hours for modules with exhausted allocated time. Requests are sent to Manager/TL for approval, with safeguards against timer usage if pending.
+15. **Task-Wise & Daily Timer Summary**: Detailed time tracking for each task and total daily hours.
+</product_requirements>
+
+<key_technical_concepts>
+-   **Backend**: FastAPI (Python), MongoDB (Database), WebSockets (FastAPI's native implementation).
+-   **Frontend**: React.js, Tailwind CSS, Shadcn UI (components), Axios (HTTP client).
+-   **Authentication**: JWT (JSON Web Tokens).
+-   **Real-time**: WebSockets for chat and notifications.
+-   **Deployment**: Supervisor for service management.
+-   **Utility**:  for file handling.
+</key_technical_concepts>
+
+<code_architecture>
+The application follows a full-stack architecture with a React frontend and a FastAPI backend, interacting with a MongoDB database.
+
+
+
+-   **/app/backend/server.py**: Main FastAPI application.
+    -   Contains MongoDB models (User, Project, Module, TimeLog, ChatMessage, Bug, DirectMessage, ChatGroup, GroupMessage, PayrollEntry, AuditLog, Notification).
+    -   Implements JWT authentication, user management, project/module CRUD, daily reports, attendance, chat (WebSocket endpoints for streams, DM, groups), payroll calculations, bug reporting, and notification logic.
+    -   **Changes**: Extensive additions for new models, endpoints, and business logic related to payroll, chat enhancements, hours-first projects, bug reporting, and notifications.
+-   **/app/backend/requirements.txt**: Lists Python dependencies, updated to include usage: websockets [--version | <uri>] and .
+-   **/app/backend/auto_logout_cron.py**: Script designed to handle auto-logout logic for active users at midnight IST.
+-   **/app/backend/setup_cron.sh**: Script to set up a crontab entry for . Note:  was unavailable, suggesting a scheduler is needed.
+-   **/app/frontend/src/index.js**: Entry point for the React app.
+    -   **Changes**: Added global error handlers and wrapped  with  to suppress ResizeObserver errors.
+-   **/app/frontend/src/App.js**: Main React component, handles routing.
+    -   **Changes**: Updated to incorporate new routes for Dashboard, Payroll, Direct Messages.
+-   **/app/frontend/src/App.css**: Global styles.
+-   **/app/frontend/src/context/AuthContext.js**: Manages user authentication state and JWT token.
+    -   **Changes**:  logic and logout endpoint integration.
+-   **/app/frontend/src/context/WebSocketContext.js**: Manages WebSocket connection for real-time features.
+-   **/app/frontend/src/pages/LoginPage.js**: User login interface.
+-   **/app/frontend/src/pages/Dashboard.js**: Main dashboard layout with navigation.
+    -   **Changes**: Added navigation links for new features like Payroll, Direct Messages, Bug Reports, and integrated .
+-   **/app/frontend/src/components/ui/*.jsx**: Shadcn UI components.
+    -   **Changes**:  and  updated for z-index issues.
+-   **/app/frontend/src/components/GlobalTimer.js**: Component for project time tracking.
+    -   **Changes**: Overhauled to support Project → Module → Task selection, real-time hour reduction, and module remaining hours display.
+-   **/app/frontend/src/components/UserManagement.js**: CEO panel for managing users.
+    -   **Changes**: Included QA Tester role,  field, and salary editing functionality.
+-   **/app/frontend/src/components/ProjectManagement.js**: Manages project and module creation.
+    -   **Changes**: Refactored for hours-first model (no dates, modules with hours, single assigned user), optional budget, and integrated  component.
+-   **/app/frontend/src/components/BugsView.js**: UI for QA testers to report bugs and view them.
+    -   **Changes**: Logic to hide Report Bug button from non-QA users.
+-   **/app/frontend/src/components/PayrollView.js**: CEO view for payroll management.
+    -   **Changes**: Displays all non-CEO users, calculates salaries, role-based color coding, and total payroll summary.
+-   **/app/frontend/src/components/DirectMessages.js**: UI for one-to-one private chats.
+-   **/app/frontend/src/components/GroupChat.js**: UI for WhatsApp-style group chats.
+-   **/app/frontend/src/components/NotificationBell.js**: Displays real-time chat notifications.
+-   **/app/frontend/src/components/ImprovedProjectCreation.js**: New component for the refined hours-first project creation workflow.
+-   **/app/frontend/src/components/ModuleDashboard.js**: Displays assigned modules for developers/designers, showing remaining/used hours.
+-   **/app/frontend/src/components/ErrorBoundary.js**: Catches React errors to prevent app crashes and gracefully handle UI issues.
+</code_architecture>
+
+<pending_tasks>
+-   **Login Redirection Issue**: The frontend login redirection is still not working properly, despite backend  endpoint functioning.
+-   **Bug Reporting UI**: The Report Bug button is still visible to non-QA users, and the bug reporting form for QA needs to correctly filter projects.
+-   **Crontab for Auto-Logout**: The  command was unavailable in the container; a scheduler solution needs to be implemented.
+-   **Dashboard Calendar Integration**: Calendar view with event management by CEO is planned but not explicitly implemented in the frontend yet.
+-   **More Estimation System UI**: The frontend components for requesting and approving more estimation hours for modules are pending.
+-   **Task-Wise & Daily Timer Summary UI**: Frontend display of detailed task-wise and daily total timer hours is pending.
+</pending_tasks>
+
+<current_work>
+The AI engineer is currently in the process of implementing a significant overhaul of the system, encompassing:
+
+1.  **Payroll System Improvement**: Refining how monthly salaries are captured (only total monthly salary, hourly rate derived from working days/hours).
+2.  **Dashboard Calendar**: Adding a calendar view to show working days, weekends, and CEO-defined events/vacations. These events will influence salary calculations.
+3.  **CEO Panel - Event & Vacation Management**: Implementing UI for CEOs to add events, holidays, or vacation days that affect working day calculations.
+4.  **CEO Panel - Edit User Salary (Promotion Feature)**: Adding functionality for CEOs to edit user salaries with an effective date and reason, maintaining an audit trail for payroll calculations.
+5.  **Attendance Removal & Timer Automation**: Removing manual attendance, automating login/logout time recording, and enhancing the timer system to allow starting timers for previous day tasks, and automatically creating new entries on task switching.
+6.  **More Estimation Request System**: Developing a workflow where developers can request additional hours for modules, subject to Manager/TL approval, with safeguards.
+7.  **Task-Wise & Daily Timer Summary**: Implementing a clear display of time spent on individual tasks and total daily working hours.
+
+The immediate next step, as per the trajectory, is to systematically implement these new features, starting with the detailed plan for these comprehensive changes.
+</current_work>
+
+<optional_next_step>
+I will continue implementing the comprehensive salary and tracking system as outlined in the detailed plan.
+</optional_next_step>
