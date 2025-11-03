@@ -426,7 +426,7 @@ class ChatMessage(BaseModel):
     sender_id: str
     sender_name: str
     message_text: str
-    attachments: List[str] = []
+    attachments: List[Any] = []  # Can store either string or dict with filename/original_name
     mentions: List[str] = []
     reactions: List[Dict[str, Any]] = []
     edited_at: Optional[datetime] = None
@@ -932,6 +932,31 @@ async def create_project(project_data: dict, current_user: User = Depends(get_cu
     stream_doc['created_at'] = stream_doc['created_at'].isoformat()
     await db.chat_streams.insert_one(stream_doc)
     
+    # Send notifications to all team members
+    for member_id in project.team_members:
+        if member_id != current_user.id:  # Don't notify the creator
+            notification = {
+                "id": str(uuid.uuid4()),
+                "user_id": member_id,
+                "sender_id": current_user.id,
+                "sender_name": current_user.name,
+                "notification_type": "project_created",
+                "message": f"You have been added to project '{project.name}'",
+                "reference_id": project.id,
+                "is_read": False,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            await db.notifications.insert_one(notification)
+            
+            # Send via WebSocket (clean ObjectId)
+            notification_clean = clean_for_websocket(notification)
+            await manager.send_personal_message({
+                "type": "notification",
+                "data": notification_clean
+            }, member_id)
+            
+            print(f"📤 Sent project assignment notification to {member_id}")
+    
     return project
 
 @api_router.get("/projects")
@@ -1054,6 +1079,34 @@ async def create_module(module_data: dict, current_user: User = Depends(get_curr
             {"id": module_data['project_id']},
             {"$addToSet": {"team_members": module_data['assigned_to']}}
         )
+    
+    # Send notification to assigned user
+    if module_data.get('assigned_to'):
+        # Get project name for better notification message
+        project = await db.projects.find_one({"id": module_data.get('project_id')}, {"_id": 0})
+        project_name = project['name'] if project else 'a project'
+        
+        notification = {
+            "id": str(uuid.uuid4()),
+            "user_id": module_data['assigned_to'],
+            "sender_id": current_user.id,
+            "sender_name": current_user.name,
+            "notification_type": "project_assigned",
+            "message": f"You have been assigned to module '{module.name}' in project '{project_name}'",
+            "reference_id": module.id,
+            "is_read": False,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.notifications.insert_one(notification)
+        
+        # Send via WebSocket (clean ObjectId)
+        notification_clean = clean_for_websocket(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification_clean
+        }, module_data['assigned_to'])
+        
+        print(f"📤 Sent module assignment notification to {module_data['assigned_to']}")
     
     return module
 
@@ -1946,15 +1999,27 @@ async def send_message(
     attachments = []
     
     if file:
-        file_ext = file.filename.split('.')[-1]
-        filename = f"{uuid.uuid4()}.{file_ext}"
-        file_path = f"/app/backend/uploads/chat_files/{filename}"
+        # Keep original filename for chat files
+        original_filename = file.filename
+        file_ext = original_filename.split('.')[-1] if '.' in original_filename else ''
         
-        async with aiofiles.open(file_path, 'wb') as f:
+        # Generate unique filename with original name preserved
+        unique_filename = f"{uuid.uuid4()}-{original_filename}"
+        
+        # Use relative path for uploads (Windows compatible)
+        upload_dir = Path(__file__).parent / "uploads" / "chat_files"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        file_path = upload_dir / unique_filename
+        
+        async with aiofiles.open(str(file_path), 'wb') as f:
             content = await file.read()
             await f.write(content)
         
-        attachments.append(filename)
+        # Store both unique filename (for server) and display name (for frontend)
+        attachments.append({
+            "filename": unique_filename,
+            "original_name": original_filename
+        })
     
     message = ChatMessage(
         stream_id=stream_id,
@@ -3235,6 +3300,34 @@ async def create_hours_first_module(
         {"id": project_id},
         {"$addToSet": {"team_members": assigned_to}}
     )
+    
+    # Send notification to assigned user
+    if assigned_to:
+        # Get project name
+        project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+        project_name = project['name'] if project else 'a project'
+        
+        notification = {
+            "id": str(uuid.uuid4()),
+            "user_id": assigned_to,
+            "sender_id": current_user.id,
+            "sender_name": current_user.name,
+            "notification_type": "project_assigned",
+            "message": f"You have been assigned to module '{name}' in project '{project_name}' ({allocated_hours}h allocated)",
+            "reference_id": module.id,
+            "is_read": False,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.notifications.insert_one(notification)
+        
+        # Send via WebSocket (clean ObjectId)
+        notification_clean = clean_for_websocket(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification_clean
+        }, assigned_to)
+        
+        print(f"📤 Sent module assignment notification to {assigned_to}")
     
     return module
 
