@@ -3276,6 +3276,92 @@ async def get_dm_conversations(current_user: User = Depends(get_current_user)):
     
     return result
 
+# ============== FILE MANAGEMENT ==============
+
+@api_router.get("/admin/chat-files/stats")
+async def get_chat_files_stats(current_user: User = Depends(get_current_user)):
+    """Get statistics about chat file storage (CEO and Manager only)"""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can access file management")
+    
+    upload_dir = Path(__file__).parent / "uploads" / "chat_files"
+    
+    if not upload_dir.exists():
+        return {
+            "total_files": 0,
+            "total_size_bytes": 0,
+            "total_size_mb": 0,
+            "oldest_file_date": None,
+            "newest_file_date": None
+        }
+    
+    files = list(upload_dir.glob("*"))
+    file_stats = []
+    total_size = 0
+    
+    for file in files:
+        if file.is_file():
+            stat = file.stat()
+            total_size += stat.st_size
+            file_stats.append({
+                "name": file.name,
+                "size_bytes": stat.st_size,
+                "modified_date": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                "age_days": (datetime.now() - datetime.fromtimestamp(stat.st_mtime)).days
+            })
+    
+    # Sort by date
+    file_stats.sort(key=lambda x: x['modified_date'], reverse=True)
+    
+    oldest_date = min(file_stats, key=lambda x: x['modified_date'])['modified_date'] if file_stats else None
+    newest_date = max(file_stats, key=lambda x: x['modified_date'])['modified_date'] if file_stats else None
+    
+    return {
+        "total_files": len(file_stats),
+        "total_size_bytes": total_size,
+        "total_size_mb": round(total_size / (1024 * 1024), 2),
+        "oldest_file_date": oldest_date,
+        "newest_file_date": newest_date,
+        "files": file_stats[:100]  # Return first 100 files
+    }
+
+@api_router.delete("/admin/chat-files/cleanup")
+async def cleanup_old_chat_files(days: int = 30, current_user: User = Depends(get_current_user)):
+    """Delete chat files older than specified days (CEO and Manager only)"""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can delete files")
+    
+    if days < 7:
+        raise HTTPException(status_code=400, detail="Cannot delete files newer than 7 days")
+    
+    upload_dir = Path(__file__).parent / "uploads" / "chat_files"
+    
+    if not upload_dir.exists():
+        return {"deleted_count": 0, "freed_space_mb": 0}
+    
+    cutoff_date = datetime.now() - timedelta(days=days)
+    deleted_files = []
+    freed_space = 0
+    
+    for file in upload_dir.glob("*"):
+        if file.is_file():
+            modified_time = datetime.fromtimestamp(file.stat().st_mtime)
+            if modified_time < cutoff_date:
+                try:
+                    size = file.stat().st_size
+                    file.unlink()
+                    deleted_files.append(file.name)
+                    freed_space += size
+                except Exception as e:
+                    print(f"Error deleting {file.name}: {e}")
+    
+    return {
+        "deleted_count": len(deleted_files),
+        "freed_space_mb": round(freed_space / (1024 * 1024), 2),
+        "cutoff_days": days,
+        "deleted_files": deleted_files[:20]  # Return first 20 deleted files
+    }
+
 # ============== CHAT GROUPS ==============
 
 @api_router.post("/chat/groups")
