@@ -1424,6 +1424,17 @@ async def reject_estimation_request(
 
 @api_router.post("/timelogs/start", response_model=TimeLog)
 async def start_timer(timer_data: dict, current_user: User = Depends(get_current_user)):
+    # Check if user has checked in today (attendance validation)
+    today = datetime.now(timezone.utc).date()
+    today_str = today.isoformat()
+    attendance = await db.attendance.find_one({"user_id": current_user.id, "date": today_str}, {"_id": 0})
+    
+    if not attendance:
+        raise HTTPException(
+            status_code=400, 
+            detail="You must check in before starting a timer. Please check in from the Attendance page first."
+        )
+    
     # Check if user has running timer
     existing = await db.timelogs.find_one({"user_id": current_user.id, "status": "running"}, {"_id": 0})
     if existing:
@@ -1799,18 +1810,47 @@ async def submit_daily_report(report_data: dict, current_user: User = Depends(ge
     doc['date'] = doc['date'].isoformat()
     doc['submitted_at'] = doc['submitted_at'].isoformat()
     await db.daily_reports.insert_one(doc)
+    
+    # Send notification to ALL users about new report
+    all_users = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
+    
+    for user in all_users:
+        # Don't notify the user who created the report
+        if user['id'] != current_user.id:
+            notification = {
+                "id": str(uuid.uuid4()),
+                "user_id": user['id'],
+                "sender_id": current_user.id,
+                "sender_name": current_user.name,
+                "notification_type": "daily_report",
+                "title": "New Daily Report",
+                "message": f"{current_user.name} submitted a daily report",
+                "reference_id": report.id,
+                "is_read": False,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            await db.notifications.insert_one(notification)
+            
+            # Send real-time notification via WebSocket
+            notification_clean = clean_for_websocket(notification)
+            await manager.send_personal_message({
+                "type": "notification",
+                "data": notification_clean
+            }, user['id'])
+    
     return report
 
 @api_router.get("/reports/daily", response_model=List[DailyReport])
 async def get_daily_reports(user_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
-    if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER, UserRole.TL]:
+    # GLOBAL: All users can see all reports
+    if user_id:
+        # If specific user_id is provided, filter by that user
         query = {"user_id": user_id}
-    elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        query = {}
     else:
-        query = {"user_id": current_user.id}
+        # Show all reports to everyone
+        query = {}
     
-    reports = await db.daily_reports.find(query, {"_id": 0}).to_list(1000)
+    reports = await db.daily_reports.find(query, {"_id": 0}).sort("submitted_at", -1).to_list(1000)
     for report in reports:
         if isinstance(report.get('date'), str):
             report['date'] = datetime.fromisoformat(report['date'])
