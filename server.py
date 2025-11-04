@@ -1514,7 +1514,30 @@ async def pause_timer(timelog_id: str, current_user: User = Depends(get_current_
         {"id": timelog_id},
         {"$set": {"status": "paused", "duration": duration, "end_time": datetime.now(timezone.utc).isoformat()}}
     )
-    return {"message": "Timer paused"}
+    return {"message": "Timer paused", "duration": duration}
+
+@api_router.put("/timelogs/{timelog_id}/resume")
+async def resume_timer(timelog_id: str, current_user: User = Depends(get_current_user)):
+    timelog_doc = await db.timelogs.find_one({"id": timelog_id, "user_id": current_user.id}, {"_id": 0})
+    if not timelog_doc:
+        raise HTTPException(status_code=404, detail="Timer not found")
+    
+    if timelog_doc['status'] != "paused":
+        raise HTTPException(status_code=400, detail="Timer is not paused")
+    
+    # Keep the accumulated duration from the pause
+    # Resume by updating status to running and resetting start_time
+    # The duration field will preserve the accumulated time before pause
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": {
+            "status": "running", 
+            "start_time": datetime.now(timezone.utc).isoformat(),
+            "end_time": None
+            # Note: duration is kept as-is to preserve accumulated time
+        }}
+    )
+    return {"message": "Timer resumed"}
 
 @api_router.put("/timelogs/{timelog_id}/stop")
 async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_user)):
