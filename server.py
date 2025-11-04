@@ -1570,6 +1570,43 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
     
     return {"message": "Timer stopped", "duration": duration}
 
+@api_router.put("/timelogs/{timelog_id}")
+async def update_timelog(
+    timelog_id: str, 
+    update_data: dict,
+    current_user: User = Depends(get_current_user)
+):
+    """Update timelog task name and description. Only allowed for today's entries."""
+    timelog_doc = await db.timelogs.find_one({"id": timelog_id, "user_id": current_user.id}, {"_id": 0})
+    if not timelog_doc:
+        raise HTTPException(status_code=404, detail="Timer entry not found")
+    
+    # Check if the timelog is from today
+    start_time = datetime.fromisoformat(timelog_doc['start_time']) if isinstance(timelog_doc['start_time'], str) else timelog_doc['start_time']
+    today = datetime.now(timezone.utc).date()
+    timelog_date = start_time.date()
+    
+    if timelog_date != today:
+        raise HTTPException(status_code=403, detail="You can only edit today's tasks")
+    
+    # Prepare update fields
+    update_fields = {}
+    if 'task_name' in update_data:
+        update_fields['task_name'] = update_data['task_name'].strip()
+    if 'task_description' in update_data:
+        update_fields['task_description'] = update_data['task_description'].strip()
+    
+    if not update_fields:
+        raise HTTPException(status_code=400, detail="No valid fields to update")
+    
+    # Update the timelog
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": update_fields}
+    )
+    
+    return {"message": "Task updated successfully", "updated_fields": update_fields}
+
 @api_router.get("/timelogs", response_model=List[TimeLog])
 async def get_timelogs(current_user: User = Depends(get_current_user)):
     if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
