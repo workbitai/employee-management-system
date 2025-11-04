@@ -1605,6 +1605,21 @@ async def update_timelog(
         {"$set": update_fields}
     )
     
+    # If this timelog has a task_id, also update the actual task
+    if timelog_doc.get('task_id'):
+        task_update_fields = {}
+        if 'task_name' in update_fields:
+            task_update_fields['title'] = update_fields['task_name']
+        if 'task_description' in update_fields:
+            task_update_fields['description'] = update_fields['task_description']
+        
+        if task_update_fields:
+            # Update the task in tasks collection
+            await db.tasks.update_one(
+                {"id": timelog_doc['task_id']},
+                {"$set": task_update_fields}
+            )
+    
     return {"message": "Task updated successfully", "updated_fields": update_fields}
 
 @api_router.get("/timelogs", response_model=List[TimeLog])
