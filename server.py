@@ -1440,12 +1440,12 @@ async def start_timer(timer_data: dict, current_user: User = Depends(get_current
     if existing:
         raise HTTPException(status_code=400, detail="You already have a running timer")
     
-    # QA Testers and CEO can start timer without project/module
-    if current_user.role in [UserRole.QA_TESTER, UserRole.CEO]:
-        # For QA testers and CEO, create timer with just task info
+    # QA Testers, CEO, and Managers can start timer without project/module
+    if current_user.role in [UserRole.QA_TESTER, UserRole.CEO, UserRole.MANAGER]:
+        # For QA testers, CEO, and Managers: create timer with just task info
         timelog_data = {
             "user_id": current_user.id,
-            "project_id": None,  # Timers don't require project for QA/CEO
+            "project_id": None,  # Timers don't require project for QA/CEO/Manager
             "module_id": None,
             "task_id": None,
             "start_time": datetime.now(timezone.utc),
