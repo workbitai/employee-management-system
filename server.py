@@ -210,7 +210,8 @@ scheduler = AsyncIOScheduler()
 async def auto_logout_at_midnight():
     """
     Auto-logout function that runs at midnight IST (00:00 IST)
-    - Stops all running timers and marks them as pending for CEO/PM approval
+    - Stops all running timers
+    - Auto-approves time within budget, sends excess to pending
     - Marks reason as 'auto-midnight-logout'
     - Creates audit log entries
     """
@@ -233,19 +234,81 @@ async def auto_logout_at_midnight():
             end_time = datetime.now(timezone.utc)
             duration = (end_time - start_time).total_seconds() / 3600  # hours
             
+            # Get user to check role
+            user = await db.users.find_one({"id": log['user_id']}, {"_id": 0})
+            
+            # Determine approval status and split duration
+            approval_status = "pending"
+            approved_by = None
+            approved_at = None
+            approved_duration = 0.0
+            pending_duration = 0.0
+            
+            # Auto-approve for roles without project/module
+            if not log.get('module_id') and user and user.get('role') in ['manager', 'ceo', 'qa_tester']:
+                approval_status = "approved"
+                approved_by = log['user_id']
+                approved_at = datetime.now(timezone.utc).isoformat()
+                approved_duration = duration
+            elif log.get('module_id'):
+                # Get module to check remaining hours
+                module = await db.modules.find_one({"id": log['module_id']}, {"_id": 0})
+                if module:
+                    allocated = module.get('allocated_hours', 0)
+                    consumed = module.get('consumed_hours', 0)
+                    pending = module.get('pending_hours', 0)
+                    remaining_hours = allocated - consumed - pending
+                    
+                    if remaining_hours > 0:
+                        # Auto-approve time within budget
+                        approved_duration = min(duration, remaining_hours)
+                        pending_duration = max(0, duration - remaining_hours)
+                        
+                        if approved_duration > 0:
+                            approval_status = "approved"
+                            approved_by = log['user_id']
+                            approved_at = datetime.now(timezone.utc).isoformat()
+                    else:
+                        # No remaining hours - all goes to pending
+                        pending_duration = duration
+                        approval_status = "pending"
+            else:
+                # No module, regular user - goes to pending
+                pending_duration = duration
+            
             # Update time log
+            update_data = {
+                "status": "stopped",
+                "end_time": end_time.isoformat(),
+                "duration": duration,
+                "approval_status": approval_status,
+                "stop_reason": "auto-midnight-logout",
+                "approved_duration": approved_duration,
+                "pending_duration": pending_duration
+            }
+            
+            if approved_by:
+                update_data["approved_by"] = approved_by
+                update_data["approved_at"] = approved_at
+                
             await db.timelogs.update_one(
                 {"id": log['id']},
-                {
-                    "$set": {
-                        "status": "stopped",
-                        "end_time": end_time.isoformat(),
-                        "duration": duration,
-                        "approval_status": "pending",
-                        "stop_reason": "auto-midnight-logout"
-                    }
-                }
+                {"$set": update_data}
             )
+            
+            # Update module hours
+            if log.get('module_id'):
+                module_updates = {}
+                if approved_duration > 0:
+                    module_updates["consumed_hours"] = approved_duration
+                if pending_duration > 0:
+                    module_updates["pending_hours"] = pending_duration
+                    
+                if module_updates:
+                    await db.modules.update_one(
+                        {"id": log['module_id']},
+                        {"$inc": module_updates}
+                    )
             
             # Create audit log
             audit_entry = {
@@ -1465,7 +1528,7 @@ async def start_timer(timer_data: dict, current_user: User = Depends(get_current
     if not timer_data.get('project_id'):
         raise HTTPException(status_code=400, detail="Project ID is required")
     
-    # Check if module has pending estimation request AND no remaining hours
+    # Check if module has remaining hours
     if timer_data.get('module_id'):
         module = await db.modules.find_one({"id": timer_data['module_id']}, {"_id": 0})
         if not module:
@@ -1477,19 +1540,27 @@ async def start_timer(timer_data: dict, current_user: User = Depends(get_current
         allocated_hours = module.get('allocated_hours', 0)
         remaining_hours = allocated_hours - consumed_hours - pending_hours
         
-        # Check for pending estimation request
-        pending_request = await db.estimation_requests.find_one({
-            "module_id": timer_data['module_id'],
-            "user_id": current_user.id,
-            "status": "pending"
-        }, {"_id": 0})
+        # BLOCK: Prevent starting timer if module has no remaining hours
+        if remaining_hours <= 0:
+            # Check if there's a pending estimation request
+            pending_request = await db.estimation_requests.find_one({
+                "module_id": timer_data['module_id'],
+                "user_id": current_user.id,
+                "status": "pending"
+            }, {"_id": 0})
+            
+            if pending_request:
+                raise HTTPException(
+                    status_code=400, 
+                    detail=f"Cannot start timer. Module '{module.get('name')}' has no remaining hours ({remaining_hours:.1f}h). Your estimation request is pending approval."
+                )
+            else:
+                raise HTTPException(
+                    status_code=400, 
+                    detail=f"Cannot start timer. Module '{module.get('name')}' has no remaining hours ({remaining_hours:.1f}h). Please request more hours from your manager."
+                )
         
-        # Only block if there's a pending request AND no remaining hours
-        if pending_request and remaining_hours <= 0:
-            raise HTTPException(
-                status_code=400, 
-                detail="Cannot start timer. You have a pending estimation request for this module and no remaining hours available"
-            )
+        logger.info(f"Starting timer on module '{module.get('name')}': {remaining_hours:.1f}h remaining")
     
     timelog = TimeLog(**timer_data, user_id=current_user.id, start_time=datetime.now(timezone.utc))
     doc = timelog.model_dump()
@@ -1552,9 +1623,20 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
     approval_status = "pending"  # Default to pending
     approved_by = None
     approved_at = None
+    send_low_hours_notification = False
+    notification_message = ""
+    approved_duration = 0.0  # Duration to be added to consumed_hours
+    pending_duration = 0.0   # Duration to be added to pending_hours
     
-    if timelog_doc.get('module_id'):
-        # Get module details
+    # Auto-approve for roles without project/module (Manager, CEO, QA Tester)
+    if not timelog_doc.get('module_id') and current_user.role in [UserRole.MANAGER, UserRole.CEO, UserRole.QA_TESTER]:
+        approval_status = "approved"
+        approved_by = current_user.id
+        approved_at = datetime.now(timezone.utc).isoformat()
+        approved_duration = duration
+        logger.info(f"Auto-approved timer for {current_user.role} (no module): {duration:.2f}h")
+    elif timelog_doc.get('module_id'):
+        # Get module details for regular users with modules
         module = await db.modules.find_one({"id": timelog_doc['module_id']}, {"_id": 0})
         if module:
             allocated = module.get('allocated_hours', 0)
@@ -1562,11 +1644,46 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
             pending = module.get('pending_hours', 0)
             remaining_hours = allocated - consumed - pending
             
-            # Auto-approve if timer duration <= remaining hours
-            if duration <= remaining_hours:
-                approval_status = "approved"
-                approved_by = current_user.id
-                approved_at = datetime.now(timezone.utc).isoformat()
+            logger.info(f"Module {module.get('name')}: allocated={allocated}h, consumed={consumed}h, pending={pending}h, remaining={remaining_hours}h, current_duration={duration:.2f}h")
+            
+            # NEW LOGIC: Split duration into approved and pending portions
+            if remaining_hours > 0:
+                # Auto-approve time within budget
+                approved_duration = min(duration, remaining_hours)
+                pending_duration = max(0, duration - remaining_hours)
+                
+                # Mark as approved if there's any approved portion
+                if approved_duration > 0:
+                    approval_status = "approved"
+                    approved_by = current_user.id
+                    approved_at = datetime.now(timezone.utc).isoformat()
+                    
+                if pending_duration > 0:
+                    logger.info(f"⚠️ Split timer: {approved_duration:.2f}h approved, {pending_duration:.2f}h pending (over budget)")
+                else:
+                    logger.info(f"✅ Fully auto-approved: {approved_duration:.2f}h <= {remaining_hours}h")
+                
+                # Check if we should send low hours notification
+                new_remaining = remaining_hours - approved_duration
+                usage_percentage = ((consumed + approved_duration) / allocated) * 100 if allocated > 0 else 100
+                
+                if pending_duration > 0:
+                    send_low_hours_notification = True
+                    notification_message = f"⚠️ OVERTIME: You worked {pending_duration:.2f}h beyond the module budget. This time needs CEO approval. Approved: {approved_duration:.2f}h, Pending: {pending_duration:.2f}h"
+                elif usage_percentage >= 95 and new_remaining > 0:
+                    send_low_hours_notification = True
+                    notification_message = f"⚠️ URGENT: Module '{module.get('name')}' is 95% used! Only {new_remaining:.1f}h remaining. Please request more hours immediately."
+                elif usage_percentage >= 90 and new_remaining > 0:
+                    send_low_hours_notification = True
+                    notification_message = f"⚠️ WARNING: Module '{module.get('name')}' is 90% used! Only {new_remaining:.1f}h remaining. Consider requesting more hours."
+                elif usage_percentage >= 80 and new_remaining > 0:
+                    send_low_hours_notification = True
+                    notification_message = f"ℹ️ NOTICE: Module '{module.get('name')}' is 80% used. {new_remaining:.1f}h remaining."
+            else:
+                # No remaining hours - all time goes to pending
+                pending_duration = duration
+                approval_status = "pending"
+                logger.info(f"❌ All pending: {duration:.2f}h (no remaining hours)")
     
     await db.timelogs.update_one(
         {"id": timelog_id},
@@ -1576,7 +1693,9 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
             "end_time": datetime.now(timezone.utc).isoformat(),
             "approval_status": approval_status,
             "approved_by": approved_by,
-            "approved_at": approved_at
+            "approved_at": approved_at,
+            "approved_duration": approved_duration,
+            "pending_duration": pending_duration
         }}
     )
     
@@ -1587,22 +1706,114 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
             {"$inc": {"actual_hours": duration}}
         )
     
-    # Update module hours based on approval status
+    # Update module hours based on approved and pending durations
     if timelog_doc.get('module_id'):
-        if approval_status == "approved":
-            # Add to consumed hours (within budget)
+        update_fields = {}
+        
+        # Add approved duration to consumed hours
+        if approved_duration > 0:
+            update_fields["consumed_hours"] = approved_duration
+            
+        # Add pending duration to pending hours
+        if pending_duration > 0:
+            update_fields["pending_hours"] = pending_duration
+            
+        if update_fields:
             await db.modules.update_one(
                 {"id": timelog_doc['module_id']},
-                {"$inc": {"consumed_hours": duration}}
-            )
-        else:
-            # Add to pending hours (exceeded budget, needs approval)
-            await db.modules.update_one(
-                {"id": timelog_doc['module_id']},
-                {"$inc": {"pending_hours": duration}}
+                {"$inc": update_fields}
             )
     
+    # Send low hours notification if needed
+    if send_low_hours_notification and notification_message:
+        notification = {
+            "id": str(uuid.uuid4()),
+            "user_id": current_user.id,
+            "sender_id": "system",
+            "sender_name": "System",
+            "notification_type": "module_low_hours",
+            "message": notification_message,
+            "reference_id": timelog_doc.get('module_id'),
+            "is_read": False,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.notifications.insert_one(notification)
+        
+        # Send via WebSocket
+        notification_clean = clean_for_websocket(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification_clean
+        }, current_user.id)
+        
+        logger.info(f"📢 Sent low hours notification to user {current_user.id}: {notification_message}")
+    
     return {"message": "Timer stopped", "duration": duration}
+
+@api_router.put("/timelogs/{timelog_id}/switch-module")
+async def switch_timer_module(
+    timelog_id: str,
+    switch_data: dict,
+    current_user: User = Depends(get_current_user)
+):
+    """Switch the running timer to a different module/project without stopping it"""
+    timelog_doc = await db.timelogs.find_one({"id": timelog_id, "user_id": current_user.id}, {"_id": 0})
+    if not timelog_doc:
+        raise HTTPException(status_code=404, detail="Timer not found")
+    
+    if timelog_doc['status'] != 'running':
+        raise HTTPException(status_code=400, detail="Can only switch module on running timers")
+    
+    new_module_id = switch_data.get('module_id')
+    new_project_id = switch_data.get('project_id')
+    new_task_id = switch_data.get('task_id')
+    
+    if not new_module_id or not new_project_id or not new_task_id:
+        raise HTTPException(status_code=400, detail="module_id, project_id, and task_id are required")
+    
+    # Verify the new module exists and has remaining hours
+    module = await db.modules.find_one({"id": new_module_id}, {"_id": 0})
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    
+    allocated = module.get('allocated_hours', 0)
+    consumed = module.get('consumed_hours', 0)
+    pending = module.get('pending_hours', 0)
+    remaining_hours = allocated - consumed - pending
+    
+    if remaining_hours <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot switch to module '{module.get('name')}': No remaining hours"
+        )
+    
+    # Update the timer with new module/project/task
+    update_fields = {
+        "project_id": new_project_id,
+        "module_id": new_module_id,
+        "task_id": new_task_id,
+    }
+    
+    # Update task name and description if provided
+    if switch_data.get('task_name'):
+        update_fields["task_name"] = switch_data['task_name']
+    if switch_data.get('task_description'):
+        update_fields["task_description"] = switch_data['task_description']
+    
+    await db.timelogs.update_one(
+        {"id": timelog_id},
+        {"$set": update_fields}
+    )
+    
+    logger.info(f"Timer {timelog_id} switched from module {timelog_doc.get('module_id')} to {new_module_id}")
+    
+    return {
+        "message": "Timer module switched successfully",
+        "timer_id": timelog_id,
+        "new_module_id": new_module_id,
+        "new_project_id": new_project_id,
+        "remaining_hours": remaining_hours
+    }
 
 @api_router.put("/timelogs/{timelog_id}")
 async def update_timelog(
@@ -3006,8 +3217,11 @@ async def approve_timer(timelog_id: str, current_user: User = Depends(get_curren
     if not timelog:
         raise HTTPException(status_code=404, detail="Timelog not found")
     
+    old_status = timelog.get('approval_status')
     duration = timelog.get('duration', 0)
     module_id = timelog.get('module_id')
+    
+    logger.info(f"Approving timer {timelog_id}: status={old_status}, duration={duration}h, module_id={module_id}")
     
     # Update timelog approval status
     await db.timelogs.update_one(
@@ -3019,9 +3233,16 @@ async def approve_timer(timelog_id: str, current_user: User = Depends(get_curren
         }}
     )
     
-    # Move hours from pending to consumed in module
-    if module_id and timelog.get('approval_status') == 'pending':
-        await db.modules.update_one(
+    # Move hours from pending to consumed in module (ONLY if was previously pending)
+    if module_id and old_status == 'pending':
+        logger.info(f"Moving {duration}h from pending to consumed for module {module_id}")
+        
+        # Get current module state before update
+        module_before = await db.modules.find_one({"id": module_id}, {"_id": 0})
+        if module_before:
+            logger.info(f"Module before: consumed={module_before.get('consumed_hours', 0)}h, pending={module_before.get('pending_hours', 0)}h")
+        
+        result = await db.modules.update_one(
             {"id": module_id},
             {
                 "$inc": {
@@ -3030,17 +3251,28 @@ async def approve_timer(timelog_id: str, current_user: User = Depends(get_curren
                 }
             }
         )
+        
+        logger.info(f"Module update result: {result.modified_count} document(s) modified")
+        
+        # Verify the update
+        module_after = await db.modules.find_one({"id": module_id}, {"_id": 0})
+        if module_after:
+            logger.info(f"Module after: consumed={module_after.get('consumed_hours', 0)}h, pending={module_after.get('pending_hours', 0)}h")
+    elif module_id and old_status != 'pending':
+        logger.info(f"⚠️ Timer was already {old_status}, not moving hours in module")
+    else:
+        logger.info(f"ℹ️ No module_id, skipping module update (Manager/CEO/QA timer)")
     
     # Log audit trail
     audit = AuditLog(
         event_type="timer-approved",
         user_id=current_user.id,
         performed_by=current_user.id,
-        details={"timelog_id": timelog_id, "duration": duration, "module_id": module_id}
+        details={"timelog_id": timelog_id, "duration": duration, "module_id": module_id, "old_status": old_status}
     )
     await db.audit_logs.insert_one(audit.model_dump())
     
-    return {"message": "Timer approved"}
+    return {"message": "Timer approved", "duration": duration, "moved_to_consumed": old_status == 'pending' and module_id is not None}
 
 @api_router.put("/payroll/reject-timer/{timelog_id}")
 async def reject_timer(timelog_id: str, reason: str, current_user: User = Depends(get_current_user)):
