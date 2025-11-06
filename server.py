@@ -1942,7 +1942,16 @@ async def get_daily_summary(date: str, current_user: User = Depends(get_current_
                     'entries': []
                 }
             
-            duration = log.get('duration', 0.0)
+            # Calculate duration for running timers in real-time
+            if log['status'] == 'running':
+                start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
+                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                duration = current_duration
+                approval_status = 'approved'  # Show running time as approved (instant)
+            else:
+                duration = log.get('duration', 0.0)
+                approval_status = log.get('approval_status', 'pending')
+            
             task_summary[task_key]['total_hours'] += duration
             total_hours += duration
             
@@ -1952,7 +1961,7 @@ async def get_daily_summary(date: str, current_user: User = Depends(get_current_
                 'end_time': log.get('end_time'),
                 'duration': duration,
                 'status': log['status'],
-                'approval_status': log.get('approval_status', 'pending')
+                'approval_status': approval_status
             }
             # Include task_name and task_description for QA/CEO timers
             if log.get('task_name'):
