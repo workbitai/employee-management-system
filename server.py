@@ -2780,9 +2780,11 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
                 day = start_time.day
                 current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
                 
-                if day in daily_logged_pending:
-                    daily_logged_pending[day] += current_duration
-                    total_pending += current_duration
+                # Add running time to APPROVED hours (instant credit)
+                # Only when stopped and over budget will excess go to pending
+                if day in daily_logged:
+                    daily_logged[day] += current_duration
+                    total_logged += current_duration
     
     # Calculate summary
     required_hours = working_days * 9
