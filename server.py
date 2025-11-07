@@ -2209,7 +2209,7 @@ async def get_attendance(
         # Only convert check_in and check_out to datetime objects
         if isinstance(att.get('check_in'), str):
             att['check_in'] = datetime.fromisoformat(att['check_in'])
-        if att.get('check_out') and isinstance(att['check_out'), str):
+        if att.get('check_out') and isinstance(att.get('check_out'), str):
             att['check_out'] = datetime.fromisoformat(att['check_out'])
         # Date remains as string (YYYY-MM-DD) for easy comparison
     
