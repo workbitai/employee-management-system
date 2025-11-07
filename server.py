@@ -2167,23 +2167,46 @@ async def check_out(current_user: User = Depends(get_current_user)):
     return {"message": "Checked out successfully", "total_hours": total_hours}
 
 @api_router.get("/attendance", response_model=List[Attendance])
-async def get_attendance(user_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
+async def get_attendance(
+    user_id: Optional[str] = None, 
+    month: Optional[str] = None,  # Format: YYYY-MM
+    all_users: Optional[bool] = False,
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Get attendance records
+    - Regular users: See only their own attendance
+    - CEO/Manager: Can see all users' attendance, filter by month
+    """
+    # Build base query
     if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
         query = {"user_id": user_id}
+    elif all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        query = {}  # Get all users
     elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        query = {}
+        query = {}  # Get all users for managers/CEO
     else:
-        query = {"user_id": current_user.id}
+        query = {"user_id": current_user.id}  # Regular users see only their own
     
-    attendance_list = await db.attendance.find(query, {"_id": 0}).to_list(1000)
+    # Add month filter if provided (for CEO/Manager monthly view)
+    if month and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        # Month format: YYYY-MM, filter dates starting with this month
+        query["date"] = {"$regex": f"^{month}"}
+        logger.info(f"Filtering attendance for month: {month}")
+    
+    attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+    
+    logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, month={month}")
+    
     for att in attendance_list:
         # Keep date as string (YYYY-MM-DD) for consistent frontend matching
         # Only convert check_in and check_out to datetime objects
         if isinstance(att.get('check_in'), str):
             att['check_in'] = datetime.fromisoformat(att['check_in'])
-        if att.get('check_out') and isinstance(att['check_out'], str):
+        if att.get('check_out') and isinstance(att['check_out'), str):
             att['check_out'] = datetime.fromisoformat(att['check_out'])
         # Date remains as string (YYYY-MM-DD) for easy comparison
+    
     return attendance_list
 
 # ============== USER ACTIVITY DASHBOARD (CEO) ==============
