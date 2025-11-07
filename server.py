@@ -2170,13 +2170,14 @@ async def check_out(current_user: User = Depends(get_current_user)):
 async def get_attendance(
     user_id: Optional[str] = None, 
     month: Optional[str] = None,  # Format: YYYY-MM
+    date: Optional[str] = None,   # Format: YYYY-MM-DD (for day-wise view)
     all_users: Optional[bool] = False,
     current_user: User = Depends(get_current_user)
 ):
     """
     Get attendance records
     - Regular users: See only their own attendance
-    - CEO/Manager: Can see all users' attendance, filter by month
+    - CEO/Manager: Can see all users' attendance, filter by month or specific date
     """
     # Build base query
     if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
@@ -2188,15 +2189,20 @@ async def get_attendance(
     else:
         query = {"user_id": current_user.id}  # Regular users see only their own
     
-    # Add month filter if provided (for CEO/Manager monthly view)
-    if month and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        # Month format: YYYY-MM, filter dates starting with this month
-        query["date"] = {"$regex": f"^{month}"}
-        logger.info(f"Filtering attendance for month: {month}")
+    # Add date or month filter if provided (for CEO/Manager views)
+    if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        if date:
+            # Specific date filter (day-wise view)
+            query["date"] = date
+            logger.info(f"Filtering attendance for date: {date}")
+        elif month:
+            # Month filter (monthly view)
+            query["date"] = {"$regex": f"^{month}"}
+            logger.info(f"Filtering attendance for month: {month}")
     
     attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
     
-    logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, month={month}")
+    logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
     
     for att in attendance_list:
         # Keep date as string (YYYY-MM-DD) for consistent frontend matching
