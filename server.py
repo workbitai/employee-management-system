@@ -2357,33 +2357,40 @@ async def send_message(
     mentions: str = Form("[]"),
     reply_to: Optional[str] = Form(None),
     forwarded_from: Optional[str] = Form(None),
-    file: Optional[UploadFile] = File(None),
+    files: List[UploadFile] = File([]),  # Changed to accept multiple files
     current_user: User = Depends(get_current_user)
 ):
     attachments = []
     
-    if file:
-        # Keep original filename for chat files
-        original_filename = file.filename
-        file_ext = original_filename.split('.')[-1] if '.' in original_filename else ''
-        
-        # Generate unique filename with original name preserved
-        unique_filename = f"{uuid.uuid4()}-{original_filename}"
+    # Handle multiple files
+    if files and len(files) > 0:
+        logger.info(f"Processing {len(files)} file(s) upload")
         
         # Use relative path for uploads (Windows compatible)
         upload_dir = Path(__file__).parent / "uploads" / "chat_files"
         upload_dir.mkdir(parents=True, exist_ok=True)
-        file_path = upload_dir / unique_filename
         
-        async with aiofiles.open(str(file_path), 'wb') as f:
-            content = await file.read()
-            await f.write(content)
-        
-        # Store both unique filename (for server) and display name (for frontend)
-        attachments.append({
-            "filename": unique_filename,
-            "original_name": original_filename
-        })
+        for file in files:
+            # Keep original filename for chat files
+            original_filename = file.filename
+            file_ext = original_filename.split('.')[-1] if '.' in original_filename else ''
+            
+            # Generate unique filename with original name preserved
+            unique_filename = f"{uuid.uuid4()}-{original_filename}"
+            file_path = upload_dir / unique_filename
+            
+            # Write file
+            async with aiofiles.open(str(file_path), 'wb') as f:
+                content = await file.read()
+                await f.write(content)
+            
+            # Store both unique filename (for server) and display name (for frontend)
+            attachments.append({
+                "filename": unique_filename,
+                "original_name": original_filename
+            })
+            
+            logger.info(f"  ✅ Saved file: {original_filename} as {unique_filename}")
     
     # Handle reply_to - fetch original message preview
     reply_to_text = None
@@ -3518,40 +3525,48 @@ async def send_direct_message(
     message_text: str = Form(default=""),
     reply_to: Optional[str] = Form(None),
     forwarded_from: Optional[str] = Form(None),
-    file: Optional[UploadFile] = File(None),
+    files: List[UploadFile] = File([]),  # Changed to accept multiple files
     current_user: User = Depends(get_current_user)
 ):
     # Validate required fields
     if not receiver_id or not receiver_id.strip():
         raise HTTPException(status_code=422, detail="receiver_id is required")
     
-    # Allow empty message_text if file is attached, otherwise require it
-    if not message_text and not file:
-        raise HTTPException(status_code=422, detail="message_text is required if no file is attached")
+    # Allow empty message_text if files are attached, otherwise require it
+    if not message_text and len(files) == 0:
+        raise HTTPException(status_code=422, detail="message_text is required if no files are attached")
     
     attachments = []
-    if file:
-        # Keep original filename for chat files
-        original_filename = file.filename
-        file_ext = original_filename.split('.')[-1] if '.' in original_filename else ''
-        
-        # Generate unique filename with original name preserved
-        unique_filename = f"{uuid.uuid4()}-{original_filename}"
+    
+    # Handle multiple files
+    if files and len(files) > 0:
+        logger.info(f"Processing {len(files)} file(s) for DM from {current_user.id} to {receiver_id}")
         
         # Use relative path for uploads (Windows compatible)
         upload_dir = Path(__file__).parent / "uploads" / "chat_files"
         upload_dir.mkdir(parents=True, exist_ok=True)
-        file_path = upload_dir / unique_filename
         
-        async with aiofiles.open(str(file_path), 'wb') as f:
-            content = await file.read()
-            await f.write(content)
-        
-        # Store both unique filename (for server) and display name (for frontend)
-        attachments.append({
-            "filename": unique_filename,
-            "original_name": original_filename
-        })
+        for file in files:
+            # Keep original filename for chat files
+            original_filename = file.filename
+            file_ext = original_filename.split('.')[-1] if '.' in original_filename else ''
+            
+            # Generate unique filename with original name preserved
+            unique_filename = f"{uuid.uuid4()}-{original_filename}"
+            file_path = upload_dir / unique_filename
+            
+            # Write file
+            async with aiofiles.open(str(file_path), 'wb') as f:
+                content = await file.read()
+                await f.write(content)
+            
+            # Store both unique filename (for server) and display name (for frontend)
+            attachments.append({
+                "filename": unique_filename,
+                "original_name": original_filename
+            })
+            
+            logger.info(f"  ✅ Saved DM file: {original_filename} as {unique_filename}")
     
     # Handle reply_to - fetch original message preview
     reply_to_text = None
@@ -3678,6 +3693,29 @@ async def forward_dm(
     }, current_user.id)
     
     return forwarded_dm
+
+@api_router.put("/chat/dm/{message_id}/react")
+async def react_to_dm(message_id: str, reaction: dict, current_user: User = Depends(get_current_user)):
+    """Add emoji reaction to a direct message"""
+    message = await db.direct_messages.find_one({"id": message_id}, {"_id": 0})
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found")
+    
+    reactions = message.get('reactions', [])
+    reactions.append({
+        "emoji": reaction['emoji'],
+        "user_id": current_user.id,
+        "user_name": current_user.name
+    })
+    
+    await db.direct_messages.update_one(
+        {"id": message_id}, 
+        {"$set": {"reactions": reactions}}
+    )
+    
+    logger.info(f"✅ Reaction {reaction['emoji']} added to DM {message_id} by {current_user.name}")
+    
+    return {"message": "Reaction added"}
 
 @api_router.get("/chat/dm/conversations")
 async def get_dm_conversations(current_user: User = Depends(get_current_user)):
