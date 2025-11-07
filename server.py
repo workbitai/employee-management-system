@@ -1926,6 +1926,9 @@ async def get_daily_summary(date: str, current_user: User = Depends(get_current_
             }
         }, {"_id": 0}).to_list(length=None)
         
+        # Debug log
+        logger.info(f"Daily summary for {date}: Found {len(timelogs)} timelogs for user {current_user.id}")
+        
         # Group by task and calculate totals
         task_summary = {}
         total_hours = 0.0
@@ -1948,9 +1951,15 @@ async def get_daily_summary(date: str, current_user: User = Depends(get_current_
                 current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
                 duration = current_duration
                 approval_status = 'approved'  # Show running time as approved (instant)
+                logger.info(f"  - Running timer: {log['id']}, duration: {duration:.2f}h")
             else:
-                duration = log.get('duration', 0.0)
+                # For stopped timers, use approved_duration if available (more accurate)
+                if 'approved_duration' in log:
+                    duration = log.get('approved_duration', 0) + log.get('pending_duration', 0)
+                else:
+                    duration = log.get('duration', 0.0)
                 approval_status = log.get('approval_status', 'pending')
+                logger.info(f"  - Stopped timer: {log['id']}, duration: {duration:.2f}h, status: {approval_status}")
             
             task_summary[task_key]['total_hours'] += duration
             total_hours += duration
@@ -2054,11 +2063,15 @@ async def submit_daily_report(report_data: dict, current_user: User = Depends(ge
     doc['submitted_at'] = doc['submitted_at'].isoformat()
     await db.daily_reports.insert_one(doc)
     
-    # Send notification to ALL users about new report
-    all_users = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
+    # Send notification to CEO and Managers ONLY (not all users)
+    managers_and_ceo = await db.users.find({
+        "is_active": True,
+        "role": {"$in": ["ceo", "manager"]}
+    }, {"_id": 0, "id": 1}).to_list(100)
     
-    for user in all_users:
-        # Don't notify the user who created the report
+    # Create ONE notification for each manager/CEO
+    for user in managers_and_ceo:
+        # Don't notify if they are the one who created the report (edge case)
         if user['id'] != current_user.id:
             notification = {
                 "id": str(uuid.uuid4()),
@@ -2080,6 +2093,8 @@ async def submit_daily_report(report_data: dict, current_user: User = Depends(ge
                 "type": "notification",
                 "data": notification_clean
             }, user['id'])
+    
+    logger.info(f"📢 Daily report notification sent to {len(managers_and_ceo)} managers/CEOs for report by {current_user.name}")
     
     return report
 
@@ -2673,6 +2688,62 @@ async def get_dashboard_stats(current_user: User = Depends(get_current_user)):
     
     return stats
 
+@api_router.get("/timelogs/debug/today")
+async def debug_today_timelogs(current_user: User = Depends(get_current_user)):
+    """Debug endpoint to check all timer entries for today"""
+    today = datetime.now(timezone.utc).date()
+    start_of_day = datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc)
+    end_of_day = datetime.combine(today, datetime.max.time()).replace(tzinfo=timezone.utc)
+    
+    all_timelogs = await db.timelogs.find({
+        "user_id": current_user.id,
+        "start_time": {
+            "$gte": start_of_day.isoformat(),
+            "$lte": end_of_day.isoformat()
+        }
+    }, {"_id": 0}).to_list(1000)
+    
+    debug_info = {
+        "date": today.isoformat(),
+        "total_entries": len(all_timelogs),
+        "entries": []
+    }
+    
+    total_from_stopped = 0
+    total_from_running = 0
+    
+    for log in all_timelogs:
+        entry_info = {
+            "id": log['id'],
+            "status": log['status'],
+            "start_time": log['start_time'],
+            "end_time": log.get('end_time'),
+            "duration": log.get('duration', 0),
+            "approved_duration": log.get('approved_duration', 0),
+            "pending_duration": log.get('pending_duration', 0),
+            "approval_status": log.get('approval_status', 'pending')
+        }
+        
+        if log['status'] == 'running':
+            start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
+            current_dur = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+            entry_info['calculated_running_duration'] = round(current_dur, 2)
+            total_from_running += current_dur
+        else:
+            if 'approved_duration' in log:
+                total_from_stopped += log.get('approved_duration', 0)
+            else:
+                if log.get('approval_status') == 'approved':
+                    total_from_stopped += log.get('duration', 0)
+        
+        debug_info['entries'].append(entry_info)
+    
+    debug_info['total_from_stopped_timers'] = round(total_from_stopped, 2)
+    debug_info['total_from_running_timer'] = round(total_from_running, 2)
+    debug_info['grand_total'] = round(total_from_stopped + total_from_running, 2)
+    
+    return debug_info
+
 @api_router.get("/dashboard/work-hours")
 async def get_work_hours_dashboard(current_user: User = Depends(get_current_user)):
     """Get work hours dashboard data (required, completed, remaining, overtime, monthly chart, calendar)"""
@@ -2748,6 +2819,8 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
     
     # Process stopped timelogs
     stopped_timelogs = [log for log in all_timelogs if log.get('status') == 'stopped']
+    logger.info(f"Processing {len(stopped_timelogs)} stopped timelogs for month {month}")
+    
     for log in stopped_timelogs:
         if log.get('start_time'):
             start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
@@ -2757,18 +2830,39 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             # Only process if it's in the correct month
             if start_time.year == year and start_time.month == month:
                 day = start_time.day
-                duration = log.get('duration', 0)
                 
-                if day in daily_logged:
-                    if log.get('approval_status') == 'approved':
-                        daily_logged[day] += duration
-                        total_logged += duration
-                    elif log.get('approval_status') == 'pending':
-                        daily_logged_pending[day] += duration
-                        total_pending += duration
+                # Use approved_duration and pending_duration if available (new timers)
+                # Otherwise fall back to old logic (backward compatibility)
+                if 'approved_duration' in log or 'pending_duration' in log:
+                    approved_dur = log.get('approved_duration', 0)
+                    pending_dur = log.get('pending_duration', 0)
+                    
+                    logger.info(f"  Day {day} - Timer {log['id'][:8]}: approved={approved_dur:.2f}h, pending={pending_dur:.2f}h (NEW SPLIT)")
+                    
+                    if day in daily_logged:
+                        daily_logged[day] += approved_dur
+                        total_logged += approved_dur
+                        daily_logged_pending[day] += pending_dur
+                        total_pending += pending_dur
+                else:
+                    # Old timers without split duration fields
+                    duration = log.get('duration', 0)
+                    status = log.get('approval_status', 'pending')
+                    
+                    logger.info(f"  Day {day} - Timer {log['id'][:8]}: duration={duration:.2f}h, status={status} (OLD)")
+                    
+                    if day in daily_logged:
+                        if log.get('approval_status') == 'approved':
+                            daily_logged[day] += duration
+                            total_logged += duration
+                        elif log.get('approval_status') == 'pending':
+                            daily_logged_pending[day] += duration
+                            total_pending += duration
     
     # Include running timer if it's from this month
     running_timers = [log for log in all_timelogs if log.get('status') == 'running']
+    logger.info(f"Found {len(running_timers)} running timers")
+    
     for running_timer in running_timers:
         if running_timer.get('start_time'):
             start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
@@ -2778,7 +2872,13 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             # Only process if it's in the correct month
             if start_time.year == year and start_time.month == month:
                 day = start_time.day
-                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                
+                # Include any previously accumulated duration (from pause/resume or switches)
+                previous_duration = running_timer.get('duration', 0)
+                current_elapsed = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                current_duration = current_elapsed + previous_duration
+                
+                logger.info(f"  Day {day} - Running timer {running_timer['id'][:8]}: elapsed={current_elapsed:.2f}h, previous={previous_duration:.2f}h, total={current_duration:.2f}h")
                 
                 # Add running time to APPROVED hours (instant credit)
                 # Only when stopped and over budget will excess go to pending
@@ -2792,6 +2892,10 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
     remaining_hours = max(0, required_hours - completed_hours)
     overtime_hours = max(0, completed_hours - required_hours)
     completion_percentage = (completed_hours / required_hours * 100) if required_hours > 0 else 0
+    
+    # Debug log for today
+    today_day = datetime.now(timezone.utc).day
+    logger.info(f"Work hours summary - Today (day {today_day}): approved={daily_logged.get(today_day, 0):.2f}h, pending={daily_logged_pending.get(today_day, 0):.2f}h, total={completed_hours:.2f}h")
     
     # Build calendar data
     calendar_data = {}
