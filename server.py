@@ -2351,6 +2351,144 @@ async def get_user_activity_detail(
         "time_entries": enriched_logs
     }
 
+@api_router.put("/users/{user_id}/stop-timer")
+async def stop_user_timer_by_ceo(
+    user_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """CEO endpoint to stop any user's active timer"""
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can stop other users' timers")
+    
+    # Get the target user info
+    target_user = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not target_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Find the user's active timer
+    active_timer = await db.timelogs.find_one(
+        {"user_id": user_id, "status": "running"},
+        {"_id": 0}
+    )
+    
+    if not active_timer:
+        raise HTTPException(status_code=404, detail="No active timer found for this user")
+    
+    # Calculate duration
+    start_time = datetime.fromisoformat(active_timer['start_time']) if isinstance(active_timer['start_time'], str) else active_timer['start_time']
+    duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+    
+    # Check if timer should be auto-approved based on remaining module hours
+    approval_status = "pending"
+    approved_by = None
+    approved_at = None
+    approved_duration = 0.0
+    pending_duration = 0.0
+    
+    # Auto-approve for roles without project/module (Manager, CEO, QA Tester)
+    if not active_timer.get('module_id') and target_user.get('role') in ['manager', 'ceo', 'qa_tester']:
+        approval_status = "approved"
+        approved_by = user_id
+        approved_at = datetime.now(timezone.utc).isoformat()
+        approved_duration = duration
+    elif active_timer.get('module_id'):
+        # Get module details
+        module = await db.modules.find_one({"id": active_timer['module_id']}, {"_id": 0})
+        if module:
+            allocated = module.get('allocated_hours', 0)
+            consumed = module.get('consumed_hours', 0)
+            pending = module.get('pending_hours', 0)
+            remaining_hours = allocated - consumed - pending
+            
+            if remaining_hours > 0:
+                # Auto-approve time within budget
+                approved_duration = min(duration, remaining_hours)
+                pending_duration = max(0, duration - remaining_hours)
+                
+                if approved_duration > 0:
+                    approval_status = "approved"
+                    approved_by = user_id
+                    approved_at = datetime.now(timezone.utc).isoformat()
+            else:
+                # No remaining hours - all time goes to pending
+                pending_duration = duration
+                approval_status = "pending"
+    
+    # Update the timelog
+    await db.timelogs.update_one(
+        {"id": active_timer['id']},
+        {"$set": {
+            "status": "stopped",
+            "duration": duration,
+            "end_time": datetime.now(timezone.utc).isoformat(),
+            "approval_status": approval_status,
+            "approved_by": approved_by,
+            "approved_at": approved_at,
+            "approved_duration": approved_duration,
+            "pending_duration": pending_duration
+        }}
+    )
+    
+    # Update task actual hours if applicable
+    if active_timer.get('task_id'):
+        await db.tasks.update_one(
+            {"id": active_timer['task_id']},
+            {"$inc": {"actual_hours": duration}}
+        )
+    
+    # Update module hours
+    if active_timer.get('module_id'):
+        update_fields = {}
+        if approved_duration > 0:
+            update_fields["consumed_hours"] = approved_duration
+        if pending_duration > 0:
+            update_fields["pending_hours"] = pending_duration
+        
+        if update_fields:
+            await db.modules.update_one(
+                {"id": active_timer['module_id']},
+                {"$inc": update_fields}
+            )
+    
+    # Send notification to the user that their timer was stopped by CEO
+    notification = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "sender_id": current_user.id,
+        "sender_name": current_user.name,
+        "notification_type": "timer_stopped",
+        "message": f"Your timer was stopped by {current_user.name} (CEO). Duration: {duration:.2f} hours. Please start a new timer to continue tracking your work.",
+        "reference_id": active_timer['id'],
+        "is_read": False,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.notifications.insert_one(notification)
+    
+    # Send real-time notification via WebSocket
+    try:
+        notification_clean = clean_for_websocket(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification_clean
+        }, user_id)
+        
+        # Also send timer_stopped event to refresh the user's UI
+        await manager.send_personal_message({
+            "type": "timer_stopped_by_ceo",
+            "message": f"Your timer was stopped by {current_user.name}",
+            "duration": round(duration, 2)
+        }, user_id)
+    except Exception as e:
+        logger.error(f"Failed to send WebSocket notification: {e}")
+    
+    logger.info(f"CEO {current_user.name} stopped timer for user {target_user.get('name')} - Duration: {duration:.2f}h")
+    
+    return {
+        "message": f"Timer stopped for {target_user.get('name')}",
+        "duration": round(duration, 2),
+        "approval_status": approval_status
+    }
+
 # ============== CHAT STREAMS ==============
 
 @api_router.post("/chat/streams", response_model=ChatStream)
