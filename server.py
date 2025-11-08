@@ -1498,6 +1498,25 @@ async def start_timer(timer_data: dict, current_user: User = Depends(get_current
             detail="You must check in before starting a timer. Please check in from the Attendance page first."
         )
     
+    # LUNCH BREAK CHECK: Block timer starts between 2:00 PM and 2:30 PM IST
+    # IST is UTC+5:30, so we need to check IST time
+    current_utc = datetime.now(timezone.utc)
+    ist_offset = timedelta(hours=5, minutes=30)
+    current_ist = current_utc + ist_offset
+    
+    # Extract hour and minute in IST
+    ist_hour = current_ist.hour
+    ist_minute = current_ist.minute
+    
+    # Check if current time is between 14:00 (2:00 PM) and 14:30 (2:30 PM) IST
+    is_lunch_break = (ist_hour == 14 and ist_minute < 30)
+    
+    if is_lunch_break:
+        raise HTTPException(
+            status_code=400,
+            detail="🍽️ Lunch Break Time! Please take a 30-minute break for your health. You can start your timer after 2:30 PM IST. This break is mandatory for your well-being."
+        )
+    
     # Check if user has running timer
     existing = await db.timelogs.find_one({"user_id": current_user.id, "status": "running"}, {"_id": 0})
     if existing:
