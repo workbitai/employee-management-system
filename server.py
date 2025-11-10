@@ -211,7 +211,7 @@ async def auto_logout_at_midnight():
     """
     Auto-logout function that runs at midnight IST (00:00 IST)
     - Stops all running timers
-    - Auto-approves time within budget, sends excess to pending
+    - Adds all duration directly to consumed_hours
     - Marks reason as 'auto-midnight-logout'
     - Creates audit log entries
     """
@@ -234,81 +234,28 @@ async def auto_logout_at_midnight():
             end_time = datetime.now(timezone.utc)
             duration = (end_time - start_time).total_seconds() / 3600  # hours
             
-            # Get user to check role
+            # Get user for logging
             user = await db.users.find_one({"id": log['user_id']}, {"_id": 0})
             
-            # Determine approval status and split duration
-            approval_status = "pending"
-            approved_by = None
-            approved_at = None
-            approved_duration = 0.0
-            pending_duration = 0.0
-            
-            # Auto-approve for roles without project/module
-            if not log.get('module_id') and user and user.get('role') in ['manager', 'ceo', 'qa_tester']:
-                approval_status = "approved"
-                approved_by = log['user_id']
-                approved_at = datetime.now(timezone.utc).isoformat()
-                approved_duration = duration
-            elif log.get('module_id'):
-                # Get module to check remaining hours
-                module = await db.modules.find_one({"id": log['module_id']}, {"_id": 0})
-                if module:
-                    allocated = module.get('allocated_hours', 0)
-                    consumed = module.get('consumed_hours', 0)
-                    pending = module.get('pending_hours', 0)
-                    remaining_hours = allocated - consumed - pending
-                    
-                    if remaining_hours > 0:
-                        # Auto-approve time within budget
-                        approved_duration = min(duration, remaining_hours)
-                        pending_duration = max(0, duration - remaining_hours)
-                        
-                        if approved_duration > 0:
-                            approval_status = "approved"
-                            approved_by = log['user_id']
-                            approved_at = datetime.now(timezone.utc).isoformat()
-                    else:
-                        # No remaining hours - all goes to pending
-                        pending_duration = duration
-                        approval_status = "pending"
-            else:
-                # No module, regular user - goes to pending
-                pending_duration = duration
-            
-            # Update time log
+            # Update time log - no approval needed, directly consumed
             update_data = {
                 "status": "stopped",
                 "end_time": end_time.isoformat(),
                 "duration": duration,
-                "approval_status": approval_status,
-                "stop_reason": "auto-midnight-logout",
-                "approved_duration": approved_duration,
-                "pending_duration": pending_duration
+                "stop_reason": "auto-midnight-logout"
             }
-            
-            if approved_by:
-                update_data["approved_by"] = approved_by
-                update_data["approved_at"] = approved_at
                 
             await db.timelogs.update_one(
                 {"id": log['id']},
                 {"$set": update_data}
             )
             
-            # Update module hours
+            # Update module hours - add directly to consumed_hours
             if log.get('module_id'):
-                module_updates = {}
-                if approved_duration > 0:
-                    module_updates["consumed_hours"] = approved_duration
-                if pending_duration > 0:
-                    module_updates["pending_hours"] = pending_duration
-                    
-                if module_updates:
-                    await db.modules.update_one(
-                        {"id": log['module_id']},
-                        {"$inc": module_updates}
-                    )
+                await db.modules.update_one(
+                    {"id": log['module_id']},
+                    {"$inc": {"consumed_hours": duration}}
+                )
             
             # Create audit log
             audit_entry = {
@@ -329,7 +276,7 @@ async def auto_logout_at_midnight():
                 "user_id": log['user_id'],
                 "type": "timer_auto_stopped",
                 "title": "Timer Auto-Stopped",
-                "message": f"Your running timer was automatically stopped at midnight and marked as pending for approval.",
+                "message": f"Your running timer was automatically stopped at midnight (Duration: {duration:.2f}h).",
                 "read": False,
                 "created_at": datetime.now(timezone.utc).isoformat()
             }
@@ -341,11 +288,245 @@ async def auto_logout_at_midnight():
                 "type": "notification",
                 "data": notification_clean
             }, log['user_id'])
+            
+            user_name = user.get('name', log['user_id']) if user else log['user_id']
+            logger.info(f"  - Stopped timer for {user_name}, duration: {duration:.2f}h")
         
         logger.info(f"Auto-logout completed. Stopped {len(running_logs)} running timers.")
         
     except Exception as e:
         logger.error(f"Error in auto_logout_at_midnight: {str(e)}")
+
+# ============== AUTO-LUNCH BREAK FUNCTION ==============
+
+async def auto_lunch_break():
+    """
+    Auto-lunch break function that runs at 2:00 PM IST (14:00 IST)
+    - Stops all running timers for mandatory 30-minute lunch break
+    - Adds all duration directly to consumed_hours
+    - Marks reason as 'auto-lunch-break'
+    - Creates audit log entries and notifications
+    """
+    try:
+        ist = pytz.timezone('Asia/Kolkata')
+        current_time = datetime.now(ist)
+        logger.info(f"Running auto-lunch break at 2:00 PM IST: {current_time}")
+        
+        # Find all running time logs
+        running_logs = await db.timelogs.find({"status": "running"}).to_list(length=None)
+        
+        if not running_logs:
+            logger.info("No running timers found for lunch break.")
+            return
+        
+        logger.info(f"Found {len(running_logs)} running timers. Stopping for lunch break...")
+        stopped_count = 0
+        
+        for log in running_logs:
+            # Calculate duration
+            start_time = log['start_time']
+            if isinstance(start_time, str):
+                start_time = datetime.fromisoformat(start_time)
+            if not start_time.tzinfo:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            
+            end_time = datetime.now(timezone.utc)
+            duration = (end_time - start_time).total_seconds() / 3600  # hours
+            
+            # Get user for logging
+            user = await db.users.find_one({"id": log['user_id']}, {"_id": 0})
+            
+            if not user:
+                continue
+            
+            # Update time log - no approval needed, directly consumed
+            update_data = {
+                "status": "stopped",
+                "end_time": end_time.isoformat(),
+                "duration": duration,
+                "stop_reason": "auto-lunch-break"
+            }
+                
+            await db.timelogs.update_one(
+                {"id": log['id']},
+                {"$set": update_data}
+            )
+            
+            # Update module hours - add directly to consumed_hours
+            if log.get('module_id'):
+                await db.modules.update_one(
+                    {"id": log['module_id']},
+                    {"$inc": {"consumed_hours": duration}}
+                )
+            
+            # Create audit log
+            audit_entry = {
+                "id": str(uuid.uuid4()),
+                "action": "auto_lunch_break",
+                "entity_type": "time_log",
+                "entity_id": log['id'],
+                "user_id": log['user_id'],
+                "performed_by": "system",
+                "details": f"Auto-stopped for lunch break at 2:00 PM IST. Timer duration: {duration:.2f} hours",
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            }
+            await db.audit_logs.insert_one(audit_entry)
+            
+            # Send notification to user
+            notification = {
+                "id": str(uuid.uuid4()),
+                "user_id": log['user_id'],
+                "sender_id": "system",
+                "sender_name": "System",
+                "notification_type": "lunch_break",
+                "type": "timer_auto_stopped",
+                "title": "🍽️ Lunch Break Time!",
+                "message": f"Your timer has been automatically stopped for the mandatory 30-minute lunch break (Duration: {duration:.2f}h). Please take a break for your health. You can resume work at 2:30 PM IST.",
+                "is_read": False,
+                "read": False,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            await db.notifications.insert_one(notification)
+            
+            # Send real-time notification via WebSocket (clean ObjectId)
+            notification_clean = clean_for_websocket(notification)
+            await manager.send_personal_message({
+                "type": "notification",
+                "data": notification_clean
+            }, log['user_id'])
+            
+            stopped_count += 1
+            logger.info(f"  - Stopped timer for {user.get('name', log['user_id'])}, duration: {duration:.2f}h")
+        
+        logger.info(f"Lunch break: {stopped_count} timers stopped successfully.")
+        logger.info(f"Users can resume work at 2:30 PM IST.")
+        
+    except Exception as e:
+        logger.error(f"Error in auto_lunch_break: {str(e)}")
+        import traceback
+        traceback.print_exc()
+
+# ============== CHECK MODULE HOURS AND STOP TIMERS ==============
+
+async def check_and_stop_exhausted_timers():
+    """
+    Background job that runs every 5 minutes
+    - Checks all running timers against their module hours
+    - Stops timers when module hours are exhausted (consumed >= allocated)
+    - Sends notification to users
+    """
+    try:
+        logger.info(f"[{datetime.now()}] Checking for exhausted module hours...")
+        
+        # Find all running timers with modules
+        running_timers = await db.timelogs.find({"status": "running", "module_id": {"$exists": True, "$ne": None}}).to_list(length=None)
+        
+        if not running_timers:
+            logger.info("No running timers with modules found.")
+            return
+        
+        logger.info(f"Checking {len(running_timers)} running timers...")
+        stopped_count = 0
+        
+        for timer in running_timers:
+            # Get module details
+            module = await db.modules.find_one({"id": timer['module_id']}, {"_id": 0})
+            if not module:
+                continue
+            
+            allocated = module.get('allocated_hours', 0)
+            consumed = module.get('consumed_hours', 0)
+            
+            # Calculate current timer duration
+            start_time = timer['start_time']
+            if isinstance(start_time, str):
+                start_time = datetime.fromisoformat(start_time)
+            if not start_time.tzinfo:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            
+            current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+            
+            # Check if adding current duration would exceed allocated hours
+            projected_consumed = consumed + current_duration
+            
+            if projected_consumed >= allocated:
+                # Stop the timer - module hours exhausted
+                logger.info(f"⚠️ Stopping timer {timer['id']} - Module '{module.get('name')}' hours exhausted ({projected_consumed:.2f}h >= {allocated:.1f}h)")
+                
+                # Calculate how much time can be added (up to the limit)
+                actual_duration = max(0, allocated - consumed)
+                
+                # Stop timer
+                await db.timelogs.update_one(
+                    {"id": timer['id']},
+                    {"$set": {
+                        "status": "stopped",
+                        "duration": actual_duration,
+                        "end_time": datetime.now(timezone.utc).isoformat(),
+                        "stop_reason": "module-hours-exhausted"
+                    }}
+                )
+                
+                # Update module hours
+                if actual_duration > 0:
+                    await db.modules.update_one(
+                        {"id": timer['module_id']},
+                        {"$inc": {"consumed_hours": actual_duration}}
+                    )
+                
+                # Get user info
+                user = await db.users.find_one({"id": timer['user_id']}, {"_id": 0})
+                if not user:
+                    continue
+                
+                # Send notification
+                notification = {
+                    "id": str(uuid.uuid4()),
+                    "user_id": timer['user_id'],
+                    "sender_id": "system",
+                    "sender_name": "System",
+                    "notification_type": "module_hours_exhausted",
+                    "type": "timer_auto_stopped",
+                    "title": "⚠️ Timer Stopped - No More Hours!",
+                    "message": f"Your timer has been automatically stopped because module '{module.get('name')}' has NO remaining hours (Used: {allocated:.1f}h / {allocated:.1f}h). Please request more hours from your manager to continue work on this module.",
+                    "is_read": False,
+                    "read": False,
+                    "created_at": datetime.now(timezone.utc).isoformat()
+                }
+                await db.notifications.insert_one(notification)
+                
+                # Send via WebSocket
+                notification_clean = clean_for_websocket(notification)
+                await manager.send_personal_message({
+                    "type": "notification",
+                    "data": notification_clean
+                }, timer['user_id'])
+                
+                # Create audit log
+                audit_entry = {
+                    "id": str(uuid.uuid4()),
+                    "action": "auto_stop_timer_hours_exhausted",
+                    "entity_type": "time_log",
+                    "entity_id": timer['id'],
+                    "user_id": timer['user_id'],
+                    "performed_by": "system",
+                    "details": f"Auto-stopped timer - Module '{module.get('name')}' hours exhausted. Allocated: {allocated:.1f}h, Timer duration: {actual_duration:.2f}h",
+                    "timestamp": datetime.now(timezone.utc).isoformat()
+                }
+                await db.audit_logs.insert_one(audit_entry)
+                
+                stopped_count += 1
+                logger.info(f"  - Stopped timer for {user.get('name', timer['user_id'])}, module: {module.get('name')}")
+        
+        if stopped_count > 0:
+            logger.info(f"✅ Stopped {stopped_count} timers due to exhausted module hours.")
+        else:
+            logger.info(f"✅ All running timers are within budget.")
+        
+    except Exception as e:
+        logger.error(f"Error in check_and_stop_exhausted_timers: {str(e)}")
+        import traceback
+        traceback.print_exc()
 
 # ============== MODELS ==============
 
@@ -411,7 +592,6 @@ class Module(BaseModel):
     description: Optional[str] = None
     allocated_hours: float  # Total hours allocated for this module
     consumed_hours: float = 0.0  # Hours used from timer
-    pending_hours: float = 0.0  # Hours pending approval
     assigned_to: str  # Single user assignment (not list)
     status: str = "pending"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -1555,9 +1735,8 @@ async def start_timer(timer_data: dict, current_user: User = Depends(get_current
         
         # Calculate remaining hours
         consumed_hours = module.get('consumed_hours', 0)
-        pending_hours = module.get('pending_hours', 0)
         allocated_hours = module.get('allocated_hours', 0)
-        remaining_hours = allocated_hours - consumed_hours - pending_hours
+        remaining_hours = allocated_hours - consumed_hours
         
         # BLOCK: Prevent starting timer if module has no remaining hours
         if remaining_hours <= 0:
@@ -1638,83 +1817,13 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
     start_time = datetime.fromisoformat(timelog_doc['start_time']) if isinstance(timelog_doc['start_time'], str) else timelog_doc['start_time']
     duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
     
-    # Check if timer should be auto-approved based on remaining module hours
-    approval_status = "pending"  # Default to pending
-    approved_by = None
-    approved_at = None
-    send_low_hours_notification = False
-    notification_message = ""
-    approved_duration = 0.0  # Duration to be added to consumed_hours
-    pending_duration = 0.0   # Duration to be added to pending_hours
-    
-    # Auto-approve for roles without project/module (Manager, CEO, QA Tester)
-    if not timelog_doc.get('module_id') and current_user.role in [UserRole.MANAGER, UserRole.CEO, UserRole.QA_TESTER]:
-        approval_status = "approved"
-        approved_by = current_user.id
-        approved_at = datetime.now(timezone.utc).isoformat()
-        approved_duration = duration
-        logger.info(f"Auto-approved timer for {current_user.role} (no module): {duration:.2f}h")
-    elif timelog_doc.get('module_id'):
-        # Get module details for regular users with modules
-        module = await db.modules.find_one({"id": timelog_doc['module_id']}, {"_id": 0})
-        if module:
-            allocated = module.get('allocated_hours', 0)
-            consumed = module.get('consumed_hours', 0)
-            pending = module.get('pending_hours', 0)
-            remaining_hours = allocated - consumed - pending
-            
-            logger.info(f"Module {module.get('name')}: allocated={allocated}h, consumed={consumed}h, pending={pending}h, remaining={remaining_hours}h, current_duration={duration:.2f}h")
-            
-            # NEW LOGIC: Split duration into approved and pending portions
-            if remaining_hours > 0:
-                # Auto-approve time within budget
-                approved_duration = min(duration, remaining_hours)
-                pending_duration = max(0, duration - remaining_hours)
-                
-                # Mark as approved if there's any approved portion
-                if approved_duration > 0:
-                    approval_status = "approved"
-                    approved_by = current_user.id
-                    approved_at = datetime.now(timezone.utc).isoformat()
-                    
-                if pending_duration > 0:
-                    logger.info(f"⚠️ Split timer: {approved_duration:.2f}h approved, {pending_duration:.2f}h pending (over budget)")
-                else:
-                    logger.info(f"✅ Fully auto-approved: {approved_duration:.2f}h <= {remaining_hours}h")
-                
-                # Check if we should send low hours notification
-                new_remaining = remaining_hours - approved_duration
-                usage_percentage = ((consumed + approved_duration) / allocated) * 100 if allocated > 0 else 100
-                
-                if pending_duration > 0:
-                    send_low_hours_notification = True
-                    notification_message = f"⚠️ OVERTIME: You worked {pending_duration:.2f}h beyond the module budget. This time needs CEO approval. Approved: {approved_duration:.2f}h, Pending: {pending_duration:.2f}h"
-                elif usage_percentage >= 95 and new_remaining > 0:
-                    send_low_hours_notification = True
-                    notification_message = f"⚠️ URGENT: Module '{module.get('name')}' is 95% used! Only {new_remaining:.1f}h remaining. Please request more hours immediately."
-                elif usage_percentage >= 90 and new_remaining > 0:
-                    send_low_hours_notification = True
-                    notification_message = f"⚠️ WARNING: Module '{module.get('name')}' is 90% used! Only {new_remaining:.1f}h remaining. Consider requesting more hours."
-                elif usage_percentage >= 80 and new_remaining > 0:
-                    send_low_hours_notification = True
-                    notification_message = f"ℹ️ NOTICE: Module '{module.get('name')}' is 80% used. {new_remaining:.1f}h remaining."
-            else:
-                # No remaining hours - all time goes to pending
-                pending_duration = duration
-                approval_status = "pending"
-                logger.info(f"❌ All pending: {duration:.2f}h (no remaining hours)")
-    
+    # Update timelog - directly add all duration to consumed hours
     await db.timelogs.update_one(
         {"id": timelog_id},
         {"$set": {
             "status": "stopped", 
             "duration": duration, 
-            "end_time": datetime.now(timezone.utc).isoformat(),
-            "approval_status": approval_status,
-            "approved_by": approved_by,
-            "approved_at": approved_at,
-            "approved_duration": approved_duration,
-            "pending_duration": pending_duration
+            "end_time": datetime.now(timezone.utc).isoformat()
         }}
     )
     
@@ -1725,47 +1834,59 @@ async def stop_timer(timelog_id: str, current_user: User = Depends(get_current_u
             {"$inc": {"actual_hours": duration}}
         )
     
-    # Update module hours based on approved and pending durations
+    # Update module hours - add directly to consumed_hours
     if timelog_doc.get('module_id'):
-        update_fields = {}
+        await db.modules.update_one(
+            {"id": timelog_doc['module_id']},
+            {"$inc": {"consumed_hours": duration}}
+        )
         
-        # Add approved duration to consumed hours
-        if approved_duration > 0:
-            update_fields["consumed_hours"] = approved_duration
+        # Check remaining hours and send notification if low
+        module = await db.modules.find_one({"id": timelog_doc['module_id']}, {"_id": 0})
+        if module:
+            allocated = module.get('allocated_hours', 0)
+            consumed = module.get('consumed_hours', 0) + duration  # Include current duration
+            remaining_hours = allocated - consumed
+            usage_percentage = (consumed / allocated) * 100 if allocated > 0 else 100
             
-        # Add pending duration to pending hours
-        if pending_duration > 0:
-            update_fields["pending_hours"] = pending_duration
+            send_notification = False
+            notification_message = ""
             
-        if update_fields:
-            await db.modules.update_one(
-                {"id": timelog_doc['module_id']},
-                {"$inc": update_fields}
-            )
-    
-    # Send low hours notification if needed
-    if send_low_hours_notification and notification_message:
-        notification = {
-            "id": str(uuid.uuid4()),
-            "user_id": current_user.id,
-            "sender_id": "system",
-            "sender_name": "System",
-            "notification_type": "module_low_hours",
-            "message": notification_message,
-            "reference_id": timelog_doc.get('module_id'),
-            "is_read": False,
-            "created_at": datetime.now(timezone.utc).isoformat()
-        }
-        await db.notifications.insert_one(notification)
-        
-        # Send via WebSocket
-        notification_clean = clean_for_websocket(notification)
-        await manager.send_personal_message({
-            "type": "notification",
-            "data": notification_clean
-        }, current_user.id)
-        
-        logger.info(f"📢 Sent low hours notification to user {current_user.id}: {notification_message}")
+            if remaining_hours <= 0:
+                send_notification = True
+                notification_message = f"⚠️ URGENT: Module '{module.get('name')}' has EXHAUSTED all allocated hours! Consumed: {consumed:.1f}h / {allocated:.1f}h. Please request more hours immediately to continue work."
+            elif usage_percentage >= 95:
+                send_notification = True
+                notification_message = f"⚠️ URGENT: Module '{module.get('name')}' is 95% used! Only {remaining_hours:.1f}h remaining. Please request more hours immediately."
+            elif usage_percentage >= 90:
+                send_notification = True
+                notification_message = f"⚠️ WARNING: Module '{module.get('name')}' is 90% used! Only {remaining_hours:.1f}h remaining. Consider requesting more hours."
+            elif usage_percentage >= 80:
+                send_notification = True
+                notification_message = f"ℹ️ NOTICE: Module '{module.get('name')}' is 80% used. {remaining_hours:.1f}h remaining."
+            
+            if send_notification and notification_message:
+                notification = {
+                    "id": str(uuid.uuid4()),
+                    "user_id": current_user.id,
+                    "sender_id": "system",
+                    "sender_name": "System",
+                    "notification_type": "module_low_hours",
+                    "message": notification_message,
+                    "reference_id": timelog_doc.get('module_id'),
+                    "is_read": False,
+                    "created_at": datetime.now(timezone.utc).isoformat()
+                }
+                await db.notifications.insert_one(notification)
+                
+                # Send via WebSocket
+                notification_clean = clean_for_websocket(notification)
+                await manager.send_personal_message({
+                    "type": "notification",
+                    "data": notification_clean
+                }, current_user.id)
+                
+                logger.info(f"📢 Sent low hours notification to user {current_user.id}: {notification_message}")
     
     return {"message": "Timer stopped", "duration": duration}
 
@@ -1797,8 +1918,7 @@ async def switch_timer_module(
     
     allocated = module.get('allocated_hours', 0)
     consumed = module.get('consumed_hours', 0)
-    pending = module.get('pending_hours', 0)
-    remaining_hours = allocated - consumed - pending
+    remaining_hours = allocated - consumed
     
     if remaining_hours <= 0:
         raise HTTPException(
@@ -2397,54 +2517,13 @@ async def stop_user_timer_by_ceo(
     start_time = datetime.fromisoformat(active_timer['start_time']) if isinstance(active_timer['start_time'], str) else active_timer['start_time']
     duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
     
-    # Check if timer should be auto-approved based on remaining module hours
-    approval_status = "pending"
-    approved_by = None
-    approved_at = None
-    approved_duration = 0.0
-    pending_duration = 0.0
-    
-    # Auto-approve for roles without project/module (Manager, CEO, QA Tester)
-    if not active_timer.get('module_id') and target_user.get('role') in ['manager', 'ceo', 'qa_tester']:
-        approval_status = "approved"
-        approved_by = user_id
-        approved_at = datetime.now(timezone.utc).isoformat()
-        approved_duration = duration
-    elif active_timer.get('module_id'):
-        # Get module details
-        module = await db.modules.find_one({"id": active_timer['module_id']}, {"_id": 0})
-        if module:
-            allocated = module.get('allocated_hours', 0)
-            consumed = module.get('consumed_hours', 0)
-            pending = module.get('pending_hours', 0)
-            remaining_hours = allocated - consumed - pending
-            
-            if remaining_hours > 0:
-                # Auto-approve time within budget
-                approved_duration = min(duration, remaining_hours)
-                pending_duration = max(0, duration - remaining_hours)
-                
-                if approved_duration > 0:
-                    approval_status = "approved"
-                    approved_by = user_id
-                    approved_at = datetime.now(timezone.utc).isoformat()
-            else:
-                # No remaining hours - all time goes to pending
-                pending_duration = duration
-                approval_status = "pending"
-    
-    # Update the timelog
+    # Update the timelog - directly add all duration to consumed hours
     await db.timelogs.update_one(
         {"id": active_timer['id']},
         {"$set": {
             "status": "stopped",
             "duration": duration,
-            "end_time": datetime.now(timezone.utc).isoformat(),
-            "approval_status": approval_status,
-            "approved_by": approved_by,
-            "approved_at": approved_at,
-            "approved_duration": approved_duration,
-            "pending_duration": pending_duration
+            "end_time": datetime.now(timezone.utc).isoformat()
         }}
     )
     
@@ -2455,19 +2534,12 @@ async def stop_user_timer_by_ceo(
             {"$inc": {"actual_hours": duration}}
         )
     
-    # Update module hours
+    # Update module hours - add directly to consumed_hours
     if active_timer.get('module_id'):
-        update_fields = {}
-        if approved_duration > 0:
-            update_fields["consumed_hours"] = approved_duration
-        if pending_duration > 0:
-            update_fields["pending_hours"] = pending_duration
-        
-        if update_fields:
-            await db.modules.update_one(
-                {"id": active_timer['module_id']},
-                {"$inc": update_fields}
-            )
+        await db.modules.update_one(
+            {"id": active_timer['module_id']},
+            {"$inc": {"consumed_hours": duration}}
+        )
     
     # Send notification to the user that their timer was stopped by CEO
     notification = {
@@ -2504,8 +2576,7 @@ async def stop_user_timer_by_ceo(
     
     return {
         "message": f"Timer stopped for {target_user.get('name')}",
-        "duration": round(duration, 2),
-        "approval_status": approval_status
+        "duration": round(duration, 2)
     }
 
 # ============== CHAT STREAMS ==============
@@ -4414,7 +4485,28 @@ async def startup_event():
         replace_existing=True
     )
     
+    # Schedule auto-lunch break at 2:00 PM IST (14:00 IST = 8:30 UTC)
+    # IST is UTC+5:30, so 2:00 PM IST is 8:30 UTC
+    scheduler.add_job(
+        auto_lunch_break,
+        CronTrigger(hour=8, minute=30, timezone=pytz.UTC),
+        id='auto_lunch_break',
+        replace_existing=True
+    )
+    
+    # Schedule module hours check every 5 minutes
+    # This checks running timers and stops them when module hours are exhausted
+    from apscheduler.triggers.interval import IntervalTrigger
+    scheduler.add_job(
+        check_and_stop_exhausted_timers,
+        IntervalTrigger(minutes=5),
+        id='check_module_hours',
+        replace_existing=True
+    )
+    
     logger.info("Scheduler started. Auto-logout scheduled for midnight IST (18:30 UTC)")
+    logger.info("Lunch break auto-stop scheduled for 2:00 PM IST (8:30 UTC)")
+    logger.info("Module hours check scheduled every 5 minutes")
 
 # Configure logging
 logging.basicConfig(
