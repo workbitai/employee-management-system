@@ -3074,6 +3074,7 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
     # Process stopped timelogs
     stopped_timelogs = [log for log in all_timelogs if log.get('status') == 'stopped']
     logger.info(f"Processing {len(stopped_timelogs)} stopped timelogs for month {month}")
+    logger.info(f"Total timelogs found for this month: {len(all_timelogs)}")
     
     for log in stopped_timelogs:
         if log.get('start_time'):
@@ -3088,11 +3089,13 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
                 # Simply use duration - no approval/pending split anymore
                 duration = log.get('duration', 0)
                 
-                logger.info(f"  Day {day} - Timer {log['id'][:8]}: duration={duration:.2f}h")
+                logger.info(f"  Day {day} - Timer {log['id'][:8]}: duration={duration:.2f}h, start={start_time.isoformat()}")
                 
                 if day in daily_logged:
                     daily_logged[day] += duration
                     total_logged += duration
+            else:
+                logger.warning(f"  Skipping timer {log['id'][:8]} - wrong month/year: {start_time.year}-{start_time.month} (expected {year}-{month})")
     
     # Include running timer if it's from this month
     running_timers = [log for log in all_timelogs if log.get('status') == 'running']
@@ -4449,8 +4452,17 @@ async def startup_event():
         )
         if result.modified_count > 0:
             logger.info(f"Cleaned up pending_hours from {result.modified_count} modules")
+        
+        # Clean up old approved_duration/pending_duration fields from timelogs
+        # These are from the old approval system - remove them
+        result2 = await db.timelogs.update_many(
+            {"$or": [{"approved_duration": {"$exists": True}}, {"pending_duration": {"$exists": True}}]},
+            {"$unset": {"approved_duration": "", "pending_duration": "", "approval_status": ""}}
+        )
+        if result2.modified_count > 0:
+            logger.info(f"Cleaned up old approval fields from {result2.modified_count} timelogs")
     except Exception as e:
-        logger.warning(f"Could not clean up pending_hours: {e}")
+        logger.warning(f"Could not clean up old data: {e}")
     
     # Start the scheduler
     scheduler.start()
