@@ -3193,18 +3193,21 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             day_timelogs = await get_daily_timelogs_for_date(current_user.id, target_date, db)
             logged = calculate_total_hours_for_day(day_timelogs)
             
-            # Use same rounding as daily-summary (2 decimal places) for perfect match
-            calendar_data[day] = {"type": "worked" if logged > 0 else "regular", "hours": round(logged, 2)}
-            
-            # Update daily_logged to match (for consistency with total calculation)
+            # Store EXACT value (no rounding) in daily_logged for accurate total calculation
             daily_logged[day] = logged
+            
+            # Use same rounding as daily-summary (2 decimal places) for display only
+            calendar_data[day] = {"type": "worked" if logged > 0 else "regular", "hours": round(logged, 2)}
     
-    # Calculate summary AFTER calendar data is built - Recalculate total from calendar data to ensure accuracy
-    # This ensures total matches exactly with what's shown in calendar
+    # Calculate summary AFTER calendar data is built - Use EXACT values (not rounded) for total
+    # This ensures total matches exactly when you add up individual calendar day times
+    # Use daily_logged (exact values) instead of calendar_data (rounded values) for accurate sum
     total_from_calendar = 0.0
     for day in range(1, num_days + 1):
-        if day in calendar_data:
-            total_from_calendar += calendar_data[day].get('hours', 0)
+        # Use EXACT value from daily_logged (before rounding) for accurate total
+        # This ensures sum of individual calendar times = completed hours total
+        day_hours = daily_logged.get(day, 0)
+        total_from_calendar += day_hours
     
     required_hours = working_days * 9
     completed_hours = round(total_from_calendar, 2)  # Use calendar total for perfect match
