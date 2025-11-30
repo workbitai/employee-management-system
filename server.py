@@ -3175,28 +3175,7 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             else:
                 logger.warning(f"  Skipping timer {log['id'][:8]} - wrong month/year: {start_time.year}-{start_time.month} (expected {year}-{month})")
     
-    # Calculate summary - Recalculate total from calendar data to ensure accuracy
-    # This ensures total matches exactly with what's shown in calendar
-    total_from_calendar = 0.0
-    for day in range(1, num_days + 1):
-        if day in calendar_data:
-            total_from_calendar += calendar_data[day].get('hours', 0)
-    
-    required_hours = working_days * 9
-    completed_hours = round(total_from_calendar, 2)  # Use calendar total for perfect match
-    remaining_hours = max(0, required_hours - completed_hours)
-    overtime_hours = max(0, completed_hours - required_hours)
-    completion_percentage = (completed_hours / required_hours * 100) if required_hours > 0 else 0
-    
-    # Debug log for today
-    today_day = datetime.now(timezone.utc).day
-    today_date = datetime.now(timezone.utc).date()
-    if today_date.month == month and today_date.year == year:
-        today_timelogs = await get_daily_timelogs_for_date(current_user.id, today_date, db)
-        today_total = calculate_total_hours_for_day(today_timelogs)
-        logger.info(f"Work hours summary - Today (day {today_day}): calendar={calendar_data.get(today_day, {}).get('hours', 0):.2f}h, daily-summary={today_total:.2f}h, total={completed_hours:.2f}h")
-    
-    # Build calendar data - Use EXACT same calculation as daily-summary for perfect consistency
+    # Build calendar data FIRST - Use EXACT same calculation as daily-summary for perfect consistency
     # This ensures calendar hours match timer summary hours exactly (no rounding differences)
     calendar_data = {}
     for day in range(1, num_days + 1):
@@ -3219,6 +3198,27 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             
             # Update daily_logged to match (for consistency with total calculation)
             daily_logged[day] = logged
+    
+    # Calculate summary AFTER calendar data is built - Recalculate total from calendar data to ensure accuracy
+    # This ensures total matches exactly with what's shown in calendar
+    total_from_calendar = 0.0
+    for day in range(1, num_days + 1):
+        if day in calendar_data:
+            total_from_calendar += calendar_data[day].get('hours', 0)
+    
+    required_hours = working_days * 9
+    completed_hours = round(total_from_calendar, 2)  # Use calendar total for perfect match
+    remaining_hours = max(0, required_hours - completed_hours)
+    overtime_hours = max(0, completed_hours - required_hours)
+    completion_percentage = (completed_hours / required_hours * 100) if required_hours > 0 else 0
+    
+    # Debug log for today
+    today_day = datetime.now(timezone.utc).day
+    today_date = datetime.now(timezone.utc).date()
+    if today_date.month == month and today_date.year == year:
+        today_timelogs = await get_daily_timelogs_for_date(current_user.id, today_date, db)
+        today_total = calculate_total_hours_for_day(today_timelogs)
+        logger.info(f"Work hours summary - Today (day {today_day}): calendar={calendar_data.get(today_day, {}).get('hours', 0):.2f}h, daily-summary={today_total:.2f}h, total={completed_hours:.2f}h")
     
     # Build monthly chart data - Use calendar data for consistency
     chart_data = []
