@@ -669,7 +669,7 @@ class Attendance(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
     date: datetime
-    check_in: datetime
+    check_in: Optional[datetime] = None  # Optional for absent users
     check_out: Optional[datetime] = None
     status: str = "present"
     total_hours: float = 0.0
@@ -2464,7 +2464,7 @@ async def get_attendance(
                         "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
                         "user_id": user_doc['id'],
                         "date": absent_date,  # Use datetime object
-                        "check_in": absent_date,  # Required field - use same datetime for absent
+                        "check_in": None,  # No check-in for absent users
                         "check_out": None,
                         "total_hours": 0.0,
                         "status": "absent"
@@ -2491,12 +2491,16 @@ async def get_attendance(
                 # If date exists but is not datetime, try to convert
                 att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
             
-            # Convert check_in string to datetime if needed
-            if att.get('check_in') and isinstance(att.get('check_in'), str):
-                try:
-                    att['check_in'] = datetime.fromisoformat(att['check_in'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
-                except:
-                    att['check_in'] = datetime.now(timezone.utc)
+            # Convert check_in string to datetime if needed (skip for absent users)
+            if att.get('status') != 'absent':
+                if att.get('check_in') and isinstance(att.get('check_in'), str):
+                    try:
+                        att['check_in'] = datetime.fromisoformat(att['check_in'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+                    except:
+                        att['check_in'] = datetime.now(timezone.utc)
+            else:
+                # For absent users, ensure check_in is None
+                att['check_in'] = None
             
             # Convert check_out string to datetime if needed
             if att.get('check_out') and isinstance(att.get('check_out'), str):
@@ -4809,14 +4813,7 @@ async def startup_event():
     # Start the scheduler
     scheduler.start()
     
-    # Schedule auto-logout at midnight IST (00:00 IST = 18:30 UTC previous day)
-    # IST is UTC+5:30, so midnight IST is 18:30 UTC
-    scheduler.add_job(
-        auto_logout_at_midnight,
-        CronTrigger(hour=18, minute=30, timezone=pytz.UTC),
-        id='auto_logout_midnight',
-        replace_existing=True
-    )
+    # Auto-logout removed - users will only logout manually
     
     # Schedule auto-lunch break at 2:00 PM IST (14:00 IST = 8:30 UTC)
     # IST is UTC+5:30, so 2:00 PM IST is 8:30 UTC
@@ -4837,7 +4834,7 @@ async def startup_event():
         replace_existing=True
     )
     
-    logger.info("Scheduler started. Auto-logout scheduled for midnight IST (18:30 UTC)")
+    logger.info("Scheduler started. Auto-logout disabled - users logout manually only")
     logger.info("Lunch break auto-stop scheduled for 2:00 PM IST (8:30 UTC)")
     logger.info("Module hours check scheduled every 5 minutes")
 
