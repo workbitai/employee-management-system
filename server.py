@@ -94,7 +94,7 @@ app.add_middleware(
 api_router = APIRouter(prefix="/api")
 
 # ---------- HEALTH ----------
-@app.get("/healthz")
+@app.head("/healthz")
 async def healthz() -> Dict[str, Any]:
     return {"ok": True, "ts": datetime.utcnow().isoformat()}
 
