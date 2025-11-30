@@ -24,6 +24,13 @@ from db import db
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
+# Configure logging FIRST before it's used anywhere
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
 # MongoDB connection with connection timeout
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 # Add connection timeout and retry parameters
@@ -62,6 +69,13 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 1440  # 24 hours
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
 
+# Configure logging FIRST
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
 # Create the main app with increased file upload limit (400 MB)
 app = FastAPI(
     title="BitAI API",
@@ -75,11 +89,23 @@ app = FastAPI(
 MAX_UPLOAD_SIZE = 400 * 1024 * 1024  # 400 MB
 
 # CORS configuration - Add middleware BEFORE routes
-cors_origins = os.environ.get('CORS_ORIGINS', 'https://bitaiinfotech.com,http://localhost:3000,http://localhost:3001').split(',')
-if cors_origins == ['*']:
+cors_origins_env = os.environ.get('CORS_ORIGINS', 'https://bitaiinfotech.com,http://localhost:3000,http://localhost:3001')
+logger.info(f"🔧 CORS Origins from env: {cors_origins_env}")
+
+if cors_origins_env == '*':
     allow_origins = ["*"]
+    logger.info("✅ CORS: Allowing all origins (*)")
 else:
-    allow_origins = [origin.strip() for origin in cors_origins]
+    allow_origins = [origin.strip() for origin in cors_origins_env.split(',') if origin.strip()]
+    # Also add origins without trailing slash
+    additional_origins = []
+    for origin in allow_origins:
+        if origin.endswith('/'):
+            additional_origins.append(origin.rstrip('/'))
+        else:
+            additional_origins.append(origin + '/')
+    allow_origins = list(set(allow_origins + additional_origins))
+    logger.info(f"✅ CORS: Allowing origins: {allow_origins}")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2391,68 +2417,72 @@ async def get_attendance(
     - Regular users: See only their own attendance
     - CEO/Manager: Can see all users' attendance, filter by month or specific date
     """
-    # Build base query
-    if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        query = {"user_id": user_id}
-    elif all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        query = {}  # Get all users
-    elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        query = {}  # Get all users for managers/CEO
-    else:
-        query = {"user_id": current_user.id}  # Regular users see only their own
-    
-    # Add date or month filter if provided (for CEO/Manager views)
-    if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        if date:
-            # Specific date filter (day-wise view)
-            query["date"] = date
-            logger.info(f"Filtering attendance for date: {date}")
-        elif month:
-            # Month filter (monthly view)
-            query["date"] = {"$regex": f"^{month}"}
-            logger.info(f"Filtering attendance for month: {month}")
-    
-    attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
-    
-    # For day view (specific date), also include absent users (users who didn't check in)
-    if date and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        # Get all active users
-        all_users = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
-        present_user_ids = {att['user_id'] for att in attendance_list}
+    try:
+        # Build base query
+        if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            query = {"user_id": user_id}
+        elif all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            query = {}  # Get all users
+        elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            query = {}  # Get all users for managers/CEO
+        else:
+            query = {"user_id": current_user.id}  # Regular users see only their own
         
-        # Create absent entries for users who didn't check in
-        for user_doc in all_users:
-            if user_doc['id'] not in present_user_ids:
-                absent_entry = {
-                    "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
-                    "user_id": user_doc['id'],
-                    "date": date,
-                    "check_in": None,
-                    "check_out": None,
-                    "total_hours": 0.0,
-                    "status": "absent"
-                }
-                attendance_list.append(absent_entry)
-    
-    logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
-    
-    for att in attendance_list:
-        # Keep date as string (YYYY-MM-DD) for consistent frontend matching
-        # Only convert check_in and check_out to datetime objects if they exist
-        if att.get('check_in') and isinstance(att.get('check_in'), str):
-            att['check_in'] = datetime.fromisoformat(att['check_in'])
-        if att.get('check_out') and isinstance(att.get('check_out'), str):
-            att['check_out'] = datetime.fromisoformat(att['check_out'])
-        # Date remains as string (YYYY-MM-DD) for easy comparison
+        # Add date or month filter if provided (for CEO/Manager views)
+        if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            if date:
+                # Specific date filter (day-wise view)
+                query["date"] = date
+                logger.info(f"Filtering attendance for date: {date}")
+            elif month:
+                # Month filter (monthly view)
+                query["date"] = {"$regex": f"^{month}"}
+                logger.info(f"Filtering attendance for month: {month}")
         
-        # Ensure status is set
-        if not att.get('status'):
-            if att.get('check_in'):
-                att['status'] = 'present'
-            else:
-                att['status'] = 'absent'
-    
-    return attendance_list
+        attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+        
+        # For day view (specific date), also include absent users (users who didn't check in)
+        if date and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            # Get all active users
+            all_users_list = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
+            present_user_ids = {att['user_id'] for att in attendance_list}
+            
+            # Create absent entries for users who didn't check in
+            for user_doc in all_users_list:
+                if user_doc['id'] not in present_user_ids:
+                    absent_entry = {
+                        "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
+                        "user_id": user_doc['id'],
+                        "date": date,
+                        "check_in": None,
+                        "check_out": None,
+                        "total_hours": 0.0,
+                        "status": "absent"
+                    }
+                    attendance_list.append(absent_entry)
+        
+        logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
+        
+        for att in attendance_list:
+            # Keep date as string (YYYY-MM-DD) for consistent frontend matching
+            # Only convert check_in and check_out to datetime objects if they exist
+            if att.get('check_in') and isinstance(att.get('check_in'), str):
+                att['check_in'] = datetime.fromisoformat(att['check_in'])
+            if att.get('check_out') and isinstance(att.get('check_out'), str):
+                att['check_out'] = datetime.fromisoformat(att['check_out'])
+            # Date remains as string (YYYY-MM-DD) for easy comparison
+            
+            # Ensure status is set
+            if not att.get('status'):
+                if att.get('check_in'):
+                    att['status'] = 'present'
+                else:
+                    att['status'] = 'absent'
+        
+        return attendance_list
+    except Exception as e:
+        logger.error(f"Error fetching attendance: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to fetch attendance: {str(e)}")
 
 # ============== USER ACTIVITY DASHBOARD (CEO) ==============
 
@@ -2915,6 +2945,52 @@ async def forward_message(
             }, member_id)
     
     return forwarded_msg
+
+@api_router.post("/chat/messages/{message_id}/forward-to-dm")
+async def forward_group_message_to_dm(
+    message_id: str,
+    target_user_id: str = Form(...),
+    current_user: User = Depends(get_current_user)
+):
+    """Forward a group message to a direct message"""
+    # Get original message
+    original_msg = await db.chat_messages.find_one({"id": message_id}, {"_id": 0})
+    if not original_msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+    
+    # Check if target user exists
+    target_user = await db.users.find_one({"id": target_user_id}, {"_id": 0})
+    if not target_user:
+        raise HTTPException(status_code=404, detail="Target user not found")
+    
+    # Create direct message
+    dm = DirectMessage(
+        sender_id=current_user.id,
+        sender_name=current_user.name,
+        receiver_id=target_user_id,
+        receiver_name=target_user['name'],
+        message_text=original_msg.get('message_text', ''),
+        attachments=original_msg.get('attachments', []),
+        forwarded_from=message_id,
+        is_forwarded=True
+    )
+    
+    doc = dm.model_dump()
+    doc['timestamp'] = doc['timestamp'].isoformat()
+    await db.direct_messages.insert_one(doc)
+    
+    # Send WebSocket update to both sender and receiver
+    msg_for_ws = clean_for_websocket(doc)
+    await manager.send_personal_message({
+        "type": "direct_message",
+        "message": msg_for_ws
+    }, current_user.id)
+    await manager.send_personal_message({
+        "type": "direct_message",
+        "message": msg_for_ws
+    }, target_user_id)
+    
+    return dm
 
 @api_router.get("/chat/messages/{stream_id}/topics")
 async def get_topics(stream_id: str, current_user: User = Depends(get_current_user)):
@@ -4727,13 +4803,6 @@ async def startup_event():
     logger.info("Scheduler started. Auto-logout scheduled for midnight IST (18:30 UTC)")
     logger.info("Lunch break auto-stop scheduled for 2:00 PM IST (8:30 UTC)")
     logger.info("Module hours check scheduled every 5 minutes")
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
 
 # Include router
 app.include_router(api_router)
