@@ -850,6 +850,103 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
+# ============== CENTRALIZED TIME CALCULATION ==============
+
+def calculate_timer_duration(timelog: dict) -> float:
+    """
+    CENTRALIZED TIME CALCULATION FUNCTION
+    This function calculates the duration for a timer log consistently across the entire application.
+    Used by: daily-summary, work-hours dashboard, calendar, timer summary, and all time displays.
+    
+    Args:
+        timelog: Dictionary containing timer log data with 'status', 'start_time', and optional 'duration'
+    
+    Returns:
+        float: Duration in decimal hours (e.g., 2.5 = 2 hours 30 minutes)
+    
+    Rules:
+        - For 'stopped' timers: Use the stored 'duration' field
+        - For 'running' timers: Calculate from start_time to current time
+        - Always returns duration in hours as float
+        - Handles timezone conversions properly
+    """
+    if not timelog or not timelog.get('start_time'):
+        return 0.0
+    
+    status = timelog.get('status', 'stopped')
+    start_time = timelog.get('start_time')
+    
+    # Parse start_time if it's a string
+    if isinstance(start_time, str):
+        try:
+            start_time = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+        except:
+            try:
+                start_time = datetime.fromisoformat(start_time)
+            except:
+                logger.error(f"Invalid start_time format: {start_time}")
+                return 0.0
+    
+    # Ensure timezone awareness
+    if not start_time.tzinfo:
+        start_time = start_time.replace(tzinfo=timezone.utc)
+    
+    if status == 'running':
+        # For running timers: calculate from start_time to now
+        current_time = datetime.now(timezone.utc)
+        duration_seconds = (current_time - start_time).total_seconds()
+        duration_hours = duration_seconds / 3600.0
+        return max(0.0, duration_hours)  # Ensure non-negative
+    else:
+        # For stopped timers: use the stored duration
+        stored_duration = timelog.get('duration', 0.0)
+        if stored_duration is None:
+            return 0.0
+        return float(stored_duration)
+
+async def get_daily_timelogs_for_date(user_id: str, target_date: datetime.date, db) -> list:
+    """
+    CENTRALIZED FUNCTION to get all timelogs for a specific date.
+    Used consistently across all endpoints.
+    
+    Args:
+        user_id: User ID to filter timelogs
+        target_date: Date object (datetime.date)
+        db: Database instance
+    
+    Returns:
+        list: List of timelog documents for that date
+    """
+    start_of_day = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
+    end_of_day = datetime.combine(target_date, datetime.max.time()).replace(tzinfo=timezone.utc)
+    
+    timelogs = await db.timelogs.find({
+        "user_id": user_id,
+        "start_time": {
+            "$gte": start_of_day.isoformat(),
+            "$lte": end_of_day.isoformat()
+        }
+    }, {"_id": 0}).to_list(length=None)
+    
+    return timelogs
+
+def calculate_total_hours_for_day(timelogs: list) -> float:
+    """
+    CENTRALIZED FUNCTION to calculate total hours for a day from timelogs.
+    Uses the centralized calculate_timer_duration function.
+    
+    Args:
+        timelogs: List of timelog dictionaries
+    
+    Returns:
+        float: Total hours for the day
+    """
+    total_hours = 0.0
+    for log in timelogs:
+        duration = calculate_timer_duration(log)
+        total_hours += duration
+    return total_hours
+
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> User:
     token = credentials.credentials
     try:
@@ -2045,7 +2142,8 @@ async def get_active_timer(current_user: User = Depends(get_current_user)):
 
 @api_router.get("/timelogs/daily-summary/{date}")
 async def get_daily_summary(date: str, current_user: User = Depends(get_current_user)):
-    """Get task-wise timer summary for a specific date. Format: YYYY-MM-DD"""
+    """Get task-wise timer summary for a specific date. Format: YYYY-MM-DD
+    Uses CENTRALIZED time calculation for consistency."""
     try:
         # Parse date - handle both YYYY-MM-DD and YYYY-MM-DDTHH:MM:SS formats
         if 'T' in date:
@@ -2053,22 +2151,13 @@ async def get_daily_summary(date: str, current_user: User = Depends(get_current_
         else:
             target_date = datetime.strptime(date, "%Y-%m-%d").date()
         
-        start_of_day = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
-        end_of_day = datetime.combine(target_date, datetime.max.time()).replace(tzinfo=timezone.utc)
-        
-        # Get all timelogs for this user on this date
-        timelogs = await db.timelogs.find({
-            "user_id": current_user.id,
-            "start_time": {
-                "$gte": start_of_day.isoformat(),
-                "$lte": end_of_day.isoformat()
-            }
-        }, {"_id": 0}).to_list(length=None)
+        # Use centralized function to get timelogs
+        timelogs = await get_daily_timelogs_for_date(current_user.id, target_date, db)
         
         # Debug log
         logger.info(f"Daily summary for {date}: Found {len(timelogs)} timelogs for user {current_user.id}")
         
-        # Group by task and calculate totals
+        # Group by task and calculate totals using CENTRALIZED calculation
         task_summary = {}
         total_hours = 0.0
         
@@ -2084,16 +2173,9 @@ async def get_daily_summary(date: str, current_user: User = Depends(get_current_
                     'entries': []
                 }
             
-            # Calculate duration for running timers in real-time
-            if log['status'] == 'running':
-                start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
-                current_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
-                duration = current_duration
-                logger.info(f"  - Running timer: {log['id']}, duration: {duration:.2f}h")
-            else:
-                # For stopped timers, use duration directly
-                duration = log.get('duration', 0.0)
-                logger.info(f"  - Stopped timer: {log['id']}, duration: {duration:.2f}h")
+            # Use CENTRALIZED calculation function
+            duration = calculate_timer_duration(log)
+            logger.info(f"  - Timer {log['id']}: status={log.get('status')}, duration={duration:.2f}h")
             
             task_summary[task_key]['total_hours'] += duration
             total_hours += duration
@@ -2455,11 +2537,11 @@ async def get_user_activity_detail(
     # Calculate total hours
     total_hours = sum(log.get('duration', 0.0) for log in timelogs if log.get('duration'))
     
-    # Calculate hours by status
-    approved_hours = sum(log.get('duration', 0.0) for log in timelogs 
-                        if log.get('approval_status') == 'approved')
-    pending_hours = sum(log.get('duration', 0.0) for log in timelogs 
-                       if log.get('approval_status') == 'pending')
+    # Calculate total hours using CENTRALIZED calculation
+    total_hours_calculated = 0.0
+    for log in timelogs:
+        duration = calculate_timer_duration(log)
+        total_hours_calculated += duration
     
     return {
         "user": {
@@ -2477,9 +2559,7 @@ async def get_user_activity_detail(
             "status": "Present" if attendance else "Absent"
         },
         "timer_summary": {
-            "total_hours": round(total_hours, 2),
-            "approved_hours": round(approved_hours, 2),
-            "pending_hours": round(pending_hours, 2),
+            "total_hours": round(total_hours_calculated, 2),
             "entries_count": len(timelogs)
         },
         "time_entries": enriched_logs
@@ -3064,19 +3144,17 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
         }
     }, {"_id": 0}).to_list(1000)
     
-    # Calculate daily hours logged
+    # Calculate daily hours logged using CENTRALIZED calculation
     daily_logged = {}  # day -> logged hours
     for day in range(1, num_days + 1):
         daily_logged[day] = 0
     
     total_logged = 0
     
-    # Process stopped timelogs
-    stopped_timelogs = [log for log in all_timelogs if log.get('status') == 'stopped']
-    logger.info(f"Processing {len(stopped_timelogs)} stopped timelogs for month {month}")
-    logger.info(f"Total timelogs found for this month: {len(all_timelogs)}")
+    logger.info(f"Processing {len(all_timelogs)} timelogs for month {month} using CENTRALIZED calculation")
     
-    for log in stopped_timelogs:
+    # Process all timelogs using CENTRALIZED calculation function
+    for log in all_timelogs:
         if log.get('start_time'):
             start_time = datetime.fromisoformat(log['start_time']) if isinstance(log['start_time'], str) else log['start_time']
             if not start_time.tzinfo:
@@ -3086,43 +3164,16 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             if start_time.year == year and start_time.month == month:
                 day = start_time.day
                 
-                # Simply use duration - no approval/pending split anymore
-                duration = log.get('duration', 0)
+                # Use CENTRALIZED calculation function (same as daily-summary)
+                duration = calculate_timer_duration(log)
                 
-                logger.info(f"  Day {day} - Timer {log['id'][:8]}: duration={duration:.2f}h, start={start_time.isoformat()}")
+                logger.info(f"  Day {day} - Timer {log['id'][:8]}: status={log.get('status')}, duration={duration:.2f}h")
                 
                 if day in daily_logged:
                     daily_logged[day] += duration
                     total_logged += duration
             else:
                 logger.warning(f"  Skipping timer {log['id'][:8]} - wrong month/year: {start_time.year}-{start_time.month} (expected {year}-{month})")
-    
-    # Include running timer if it's from this month
-    running_timers = [log for log in all_timelogs if log.get('status') == 'running']
-    logger.info(f"Found {len(running_timers)} running timers")
-    
-    for running_timer in running_timers:
-        if running_timer.get('start_time'):
-            start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
-            if not start_time.tzinfo:
-                start_time = start_time.replace(tzinfo=timezone.utc)
-            
-            # Only process if it's in the correct month
-            if start_time.year == year and start_time.month == month:
-                day = start_time.day
-                
-                # Include any previously accumulated duration (from pause/resume or switches)
-                previous_duration = running_timer.get('duration', 0)
-                current_elapsed = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
-                current_duration = current_elapsed + previous_duration
-                
-                logger.info(f"  Day {day} - Running timer {running_timer['id'][:8]}: elapsed={current_elapsed:.2f}h, previous={previous_duration:.2f}h, total={current_duration:.2f}h")
-                
-                # Add running time to APPROVED hours (instant credit)
-                # Only when stopped and over budget will excess go to pending
-                if day in daily_logged:
-                    daily_logged[day] += current_duration
-                    total_logged += current_duration
     
     # Calculate summary
     required_hours = working_days * 9
@@ -3387,6 +3438,7 @@ async def delete_bug(bug_id: str, current_user: User = Depends(get_current_user)
 
 @api_router.get("/payroll/users")
 async def get_payroll_users(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
+    """Get payroll data for all users for a specific month. Uses CENTRALIZED calculation."""
     if current_user.role != UserRole.CEO:
         raise HTTPException(status_code=403, detail="Only CEO can access payroll")
     
@@ -3399,61 +3451,63 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
     if not month:
         month = datetime.now().strftime("%Y-%m")
     
+    # Parse month to get year and month
+    parsed_month = month.split('-')
+    year = int(parsed_month[0])
+    month_num = int(parsed_month[1])
+    
+    # Get working days and calculate required hours
+    from calendar import monthrange
+    _, num_days = monthrange(year, month_num)
+    
+    # Get calendar events for this month
+    start_date = f"{year}-{month_num:02d}-01"
+    end_date = f"{year}-{month_num:02d}-{num_days:02d}"
+    
+    events = await db.calendar_events.find({
+        'date': {'$gte': start_date, '$lte': end_date},
+        'event_type': {'$in': ['holiday', 'vacation']}
+    }, {"_id": 0}).to_list(length=None)
+    
+    event_dates = {event['date'] for event in events}
+    working_days = 0
+    
+    for day in range(1, num_days + 1):
+        date_obj = datetime(year, month_num, day)
+        date_str = f"{year}-{month_num:02d}-{day:02d}"
+        
+        # Only count if not Sunday and not a holiday event
+        if date_obj.weekday() != 6 and date_str not in event_dates:
+            working_days += 1
+    
+    required_working_hours = working_days * 9
+    
     payroll_data = []
     for user in users:
-        # Calculate hours for the month
+        # Get all timelogs for the month using start_time (not created_at for accuracy)
+        start_of_month = datetime(year, month_num, 1).replace(tzinfo=timezone.utc)
+        end_of_month = datetime(year, month_num, num_days, 23, 59, 59).replace(tzinfo=timezone.utc)
+        
         timelogs = await db.timelogs.find({
             "user_id": user['id'],
-            "created_at": {"$regex": f"^{month}"},
-            "status": "stopped"
+            "start_time": {
+                "$gte": start_of_month.isoformat(),
+                "$lte": end_of_month.isoformat()
+            }
         }, {"_id": 0}).to_list(1000)
         
-        approved_hours = sum(log.get('duration', 0) for log in timelogs if log.get('approval_status') == 'approved')
-        pending_hours = sum(log.get('duration', 0) for log in timelogs if log.get('approval_status') == 'pending')
-        
-        # Check for running timer and add to pending hours if same month
-        running_timer = await db.timelogs.find_one({"user_id": user['id'], "status": "running"}, {"_id": 0})
-        if running_timer and running_timer.get('created_at', '').startswith(month):
-            start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
-            if not start_time.tzinfo:
-                start_time = start_time.replace(tzinfo=timezone.utc)
-            running_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
-            pending_hours += running_duration
+        # Calculate total hours using CENTRALIZED calculation
+        total_hours = 0.0
+        for log in timelogs:
+            duration = calculate_timer_duration(log)
+            total_hours += duration
         
         hourly_rate = user.get('hourly_rate', 0) or 0
         salary = user.get('salary', 0) or 0
         
         # Calculate hourly rate from salary if not explicitly set
-        if not hourly_rate and salary:
-            # Parse month to get year and month
-            parsed_month = month.split('-')
-            year = int(parsed_month[0])
-            month_num = int(parsed_month[1])
-            
-            # Get working days using the existing endpoint logic
-            from calendar import monthrange
-            _, num_days = monthrange(year, month_num)
-            
-            # Calculate working days (excluding Sundays and holidays)
-            events = await db.calendar_events.find({
-                'date': {'$regex': f'^{month}'},
-                'event_type': {'$in': ['holiday', 'vacation']}
-            }, {"_id": 0}).to_list(length=None)
-            
-            event_dates = {event['date'] for event in events}
-            working_days = 0
-            
-            for day in range(1, num_days + 1):
-                date_obj = datetime(year, month_num, day)
-                date_str = f"{year}-{month_num:02d}-{day:02d}"
-                
-                # Only count if not Sunday and not a holiday event
-                if date_obj.weekday() != 6 and date_str not in event_dates:
-                    working_days += 1
-            
-            working_hours = working_days * 9
-            if working_hours > 0:
-                hourly_rate = salary / working_hours
+        if not hourly_rate and salary and required_working_hours > 0:
+            hourly_rate = salary / required_working_hours
         
         payroll_data.append({
             "user_id": user['id'],
@@ -3462,9 +3516,10 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
             "role": user['role'],
             "hourly_rate": round(hourly_rate, 2) if hourly_rate else 0,
             "salary": salary,
-            "approved_hours": round(approved_hours, 2),
-            "pending_hours": round(pending_hours, 2),
-            "computed_salary": round(hourly_rate * approved_hours, 2) if hourly_rate and approved_hours else 0
+            "total_hours": round(total_hours, 2),  # Total hours worked (no pending/approved split)
+            "required_hours": required_working_hours,  # Required hours for the month
+            "working_days": working_days,
+            "computed_salary": round(hourly_rate * total_hours, 2) if hourly_rate and total_hours else 0
         })
     
     return payroll_data
@@ -3514,10 +3569,10 @@ async def get_user_timesheet(user_id: str, month: Optional[str] = None, current_
             log['end_time'] = datetime.fromisoformat(log['end_time'])
             if not log['end_time'].tzinfo:
                 log['end_time'] = log['end_time'].replace(tzinfo=timezone.utc)
-        elif log.get('status') == 'running':
-            # For running timers, calculate current duration
-            current_duration = (datetime.now(timezone.utc) - log['start_time']).total_seconds() / 3600
-            log['duration'] = current_duration
+        
+        # Use CENTRALIZED calculation for duration
+        calculated_duration = calculate_timer_duration(log)
+        log['duration'] = calculated_duration
         
         if isinstance(log.get('created_at'), str):
             log['created_at'] = datetime.fromisoformat(log['created_at'])
@@ -4386,7 +4441,8 @@ async def can_start_timer_on_module(module_id: str, current_user: User = Depends
     if module['assigned_to'] != current_user.id:
         raise HTTPException(status_code=403, detail="Module not assigned to you")
     
-    remaining = module['allocated_hours'] - module['consumed_hours'] - module['pending_hours']
+    # Calculate remaining hours (no pending hours - all hours are automatically counted)
+    remaining = module['allocated_hours'] - module.get('consumed_hours', 0)
     
     # Check for pending estimation request
     pending_request = await db.estimation_requests.find_one({
