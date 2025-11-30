@@ -2414,16 +2414,43 @@ async def get_attendance(
     
     attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
     
+    # For day view (specific date), also include absent users (users who didn't check in)
+    if date and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        # Get all active users
+        all_users = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
+        present_user_ids = {att['user_id'] for att in attendance_list}
+        
+        # Create absent entries for users who didn't check in
+        for user_doc in all_users:
+            if user_doc['id'] not in present_user_ids:
+                absent_entry = {
+                    "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
+                    "user_id": user_doc['id'],
+                    "date": date,
+                    "check_in": None,
+                    "check_out": None,
+                    "total_hours": 0.0,
+                    "status": "absent"
+                }
+                attendance_list.append(absent_entry)
+    
     logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
     
     for att in attendance_list:
         # Keep date as string (YYYY-MM-DD) for consistent frontend matching
-        # Only convert check_in and check_out to datetime objects
-        if isinstance(att.get('check_in'), str):
+        # Only convert check_in and check_out to datetime objects if they exist
+        if att.get('check_in') and isinstance(att.get('check_in'), str):
             att['check_in'] = datetime.fromisoformat(att['check_in'])
         if att.get('check_out') and isinstance(att.get('check_out'), str):
             att['check_out'] = datetime.fromisoformat(att['check_out'])
         # Date remains as string (YYYY-MM-DD) for easy comparison
+        
+        # Ensure status is set
+        if not att.get('status'):
+            if att.get('check_in'):
+                att['status'] = 'present'
+            else:
+                att['status'] = 'absent'
     
     return attendance_list
 
