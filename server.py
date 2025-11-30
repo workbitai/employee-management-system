@@ -622,9 +622,6 @@ class TimeLog(BaseModel):
     end_time: Optional[datetime] = None
     duration: float = 0.0  # in hours
     status: str = "running"  # running, paused, stopped
-    approval_status: str = "pending"  # pending, approved, rejected
-    approved_by: Optional[str] = None
-    approved_at: Optional[datetime] = None
     stop_reason: Optional[str] = None  # manual-logout, auto-midnight-logout, manual-stop
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -1809,7 +1806,6 @@ async def start_timer(timer_data: dict, current_user: User = Depends(get_current
             "task_id": None,
             "start_time": datetime.now(timezone.utc),
             "status": "running",
-            "approval_status": "pending",
             "task_name": timer_data.get('task_name', ''),
             "task_description": timer_data.get('task_description', '')
         }
@@ -2527,8 +2523,14 @@ async def get_user_activity_detail(
                     if module:
                         module_name = module['name']
         
+        # Remove pending/approval related fields - all timers are automatically approved
+        clean_log = {k: v for k, v in log.items() if k not in [
+            'approval_status', 'pending_duration', 'approved_duration', 
+            'approved_by', 'approved_at', 'rejection_reason'
+        ]}
+        
         enriched_logs.append({
-            **log,
+            **clean_log,
             "task_name": task_name,
             "project_name": project_name,
             "module_name": module_name
@@ -3631,7 +3633,14 @@ async def get_user_timesheet(user_id: str, month: Optional[str] = None, current_
             # Non-fatal enrichment failure should not break timesheet
             pass
 
-        processed_logs.append(log)
+        # Remove pending/approval related fields - all timers are automatically approved
+        # Clean the log before returning (remove approval_status, pending_duration, approved_duration, etc.)
+        clean_log = {k: v for k, v in log.items() if k not in [
+            'approval_status', 'pending_duration', 'approved_duration', 
+            'approved_by', 'approved_at', 'rejection_reason'
+        ]}
+        
+        processed_logs.append(clean_log)
     
     return processed_logs
 
@@ -4286,25 +4295,69 @@ async def remove_group_member(group_id: str, user_id: str, current_user: User = 
 
 @api_router.post("/chat/streams/{stream_id}/add-user")
 async def add_stream_user(stream_id: str, user_id: str, current_user: User = Depends(get_current_user)):
-    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
-        raise HTTPException(status_code=403, detail="Only CEO or Manager can manage stream membership")
-    
     stream = await db.chat_streams.find_one({"id": stream_id}, {"_id": 0})
     if not stream:
-        raise HTTPException(status_code=404, detail="Stream not found")
+        raise HTTPException(status_code=404, detail="Stream/Group not found")
+    
+    # Allow CEO/Manager OR group creator (admin) to add users
+    is_admin = stream.get('created_by') == current_user.id
+    is_authorized = current_user.role in [UserRole.CEO, UserRole.MANAGER] or is_admin
+    
+    if not is_authorized:
+        raise HTTPException(status_code=403, detail="Only group admin or CEO/Manager can add members")
+    
+    # Verify user exists
+    user = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
     
     if user_id not in stream['members']:
         await db.chat_streams.update_one({"id": stream_id}, {"$push": {"members": user_id}})
-    
-    return {"message": "User added to stream"}
+        return {"message": "User added to group"}
+    else:
+        return {"message": "User already in group"}
 
 @api_router.post("/chat/streams/{stream_id}/remove-user")
 async def remove_stream_user(stream_id: str, user_id: str, current_user: User = Depends(get_current_user)):
-    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
-        raise HTTPException(status_code=403, detail="Only CEO or Manager can manage stream membership")
+    stream = await db.chat_streams.find_one({"id": stream_id}, {"_id": 0})
+    if not stream:
+        raise HTTPException(status_code=404, detail="Stream/Group not found")
+    
+    # Allow CEO/Manager OR group creator (admin) to remove users
+    is_admin = stream.get('created_by') == current_user.id
+    is_authorized = current_user.role in [UserRole.CEO, UserRole.MANAGER] or is_admin
+    
+    if not is_authorized:
+        raise HTTPException(status_code=403, detail="Only group admin or CEO/Manager can remove members")
+    
+    # Don't allow removing the group creator
+    if user_id == stream.get('created_by'):
+        raise HTTPException(status_code=400, detail="Cannot remove group creator")
     
     await db.chat_streams.update_one({"id": stream_id}, {"$pull": {"members": user_id}})
-    return {"message": "User removed from stream"}
+    return {"message": "User removed from group"}
+
+@api_router.delete("/chat/streams/{stream_id}")
+async def delete_stream(stream_id: str, current_user: User = Depends(get_current_user)):
+    """Delete a chat stream/group. Only group creator (admin) or CEO/Manager can delete."""
+    stream = await db.chat_streams.find_one({"id": stream_id}, {"_id": 0})
+    if not stream:
+        raise HTTPException(status_code=404, detail="Stream/Group not found")
+    
+    # Allow CEO/Manager OR group creator (admin) to delete
+    is_admin = stream.get('created_by') == current_user.id
+    is_authorized = current_user.role in [UserRole.CEO, UserRole.MANAGER] or is_admin
+    
+    if not is_authorized:
+        raise HTTPException(status_code=403, detail="Only group admin or CEO/Manager can delete groups")
+    
+    # Delete all messages in this stream
+    await db.chat_messages.delete_many({"stream_id": stream_id})
+    
+    # Delete the stream
+    await db.chat_streams.delete_one({"id": stream_id})
+    
+    return {"message": "Group deleted successfully"}
 
 # ============== NOTIFICATIONS ==============
 
