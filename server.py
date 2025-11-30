@@ -3175,18 +3175,29 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
             else:
                 logger.warning(f"  Skipping timer {log['id'][:8]} - wrong month/year: {start_time.year}-{start_time.month} (expected {year}-{month})")
     
-    # Calculate summary
+    # Calculate summary - Recalculate total from calendar data to ensure accuracy
+    # This ensures total matches exactly with what's shown in calendar
+    total_from_calendar = 0.0
+    for day in range(1, num_days + 1):
+        if day in calendar_data:
+            total_from_calendar += calendar_data[day].get('hours', 0)
+    
     required_hours = working_days * 9
-    completed_hours = round(total_logged, 2)
+    completed_hours = round(total_from_calendar, 2)  # Use calendar total for perfect match
     remaining_hours = max(0, required_hours - completed_hours)
     overtime_hours = max(0, completed_hours - required_hours)
     completion_percentage = (completed_hours / required_hours * 100) if required_hours > 0 else 0
     
     # Debug log for today
     today_day = datetime.now(timezone.utc).day
-    logger.info(f"Work hours summary - Today (day {today_day}): logged={daily_logged.get(today_day, 0):.2f}h, total={completed_hours:.2f}h")
+    today_date = datetime.now(timezone.utc).date()
+    if today_date.month == month and today_date.year == year:
+        today_timelogs = await get_daily_timelogs_for_date(current_user.id, today_date, db)
+        today_total = calculate_total_hours_for_day(today_timelogs)
+        logger.info(f"Work hours summary - Today (day {today_day}): calendar={calendar_data.get(today_day, {}).get('hours', 0):.2f}h, daily-summary={today_total:.2f}h, total={completed_hours:.2f}h")
     
-    # Build calendar data
+    # Build calendar data - Use EXACT same calculation as daily-summary for perfect consistency
+    # This ensures calendar hours match timer summary hours exactly (no rounding differences)
     calendar_data = {}
     for day in range(1, num_days + 1):
         date_str = f"{year}-{month:02d}-{day:02d}"
@@ -3197,18 +3208,28 @@ async def get_work_hours_dashboard(current_user: User = Depends(get_current_user
         elif date_str in holidays:
             calendar_data[day] = {"type": "holiday", "hours": 0, "event": event_dates.get(date_str, {}).get('name', 'Holiday')}
         else:
-            logged = daily_logged.get(day, 0)
-            calendar_data[day] = {"type": "worked" if logged > 0 else "regular", "hours": round(logged, 1)}
+            # CRITICAL: Use EXACT same query and calculation as daily-summary endpoint
+            # This ensures calendar hours = timer summary hours (perfect match)
+            target_date = datetime(year, month, day).date()
+            day_timelogs = await get_daily_timelogs_for_date(current_user.id, target_date, db)
+            logged = calculate_total_hours_for_day(day_timelogs)
+            
+            # Use same rounding as daily-summary (2 decimal places) for perfect match
+            calendar_data[day] = {"type": "worked" if logged > 0 else "regular", "hours": round(logged, 2)}
+            
+            # Update daily_logged to match (for consistency with total calculation)
+            daily_logged[day] = logged
     
-    # Build monthly chart data
+    # Build monthly chart data - Use calendar data for consistency
     chart_data = []
     for day in range(1, num_days + 1):
-        logged = daily_logged.get(day, 0)
+        # Use calendar data which has exact same calculation as daily-summary
+        logged = calendar_data.get(day, {}).get('hours', 0)
         
         chart_data.append({
             "day": day,
             "required": daily_required.get(day, 0),
-            "logged": round(logged, 1)
+            "logged": round(logged, 2)  # Same rounding as calendar and daily-summary
         })
     
     return {
@@ -4399,32 +4420,68 @@ async def create_hours_first_module(
     
     return module
 
+async def calculate_module_consumed_hours(module_id: str, user_id: str) -> float:
+    """
+    Calculate consumed hours for a module from actual timelogs.
+    This ensures accuracy by recalculating from source data instead of stored value.
+    Handles running timers with pause/resume cycles correctly.
+    """
+    consumed = 0.0
+    
+    # Get all timelogs for this module (stopped, paused, and running)
+    all_timelogs = await db.timelogs.find({
+        "module_id": module_id,
+        "user_id": user_id,
+        "status": {"$in": ["stopped", "paused", "running"]}
+    }, {"_id": 0}).to_list(1000)
+    
+    # Sum durations from all timelogs
+    for log in all_timelogs:
+        status = log.get('status', 'stopped')
+        
+        if status == 'stopped' or status == 'paused':
+            # For stopped/paused timers, use stored duration
+            stored_duration = log.get('duration', 0)
+            if stored_duration:
+                consumed += float(stored_duration)
+        
+        elif status == 'running':
+            # For running timers, need stored duration (from pause/resume) + current running time
+            stored_duration = float(log.get('duration', 0) or 0)
+            
+            # Calculate current running duration from start_time
+            if log.get('start_time'):
+                start_time = log.get('start_time')
+                if isinstance(start_time, str):
+                    start_time = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+                    if not start_time.tzinfo:
+                        start_time = start_time.replace(tzinfo=timezone.utc)
+                elif not start_time.tzinfo:
+                    start_time = start_time.replace(tzinfo=timezone.utc)
+                
+                current_running = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
+                consumed += stored_duration + current_running
+            else:
+                # No start_time, only use stored duration
+                consumed += stored_duration
+    
+    return round(consumed, 2)  # Round to 2 decimal places for consistency
+
 @api_router.get("/modules/my-modules")
 async def get_my_modules(current_user: User = Depends(get_current_user)):
     modules = await db.modules.find({"assigned_to": current_user.id}, {"_id": 0}).to_list(1000)
     
-    # Get running timer duration if exists
-    running_timer = await db.timelogs.find_one({"user_id": current_user.id, "status": "running"}, {"_id": 0})
-    running_duration = 0
-    running_module_id = None
-    
-    if running_timer and running_timer.get('start_time'):
-        start_time = datetime.fromisoformat(running_timer['start_time']) if isinstance(running_timer['start_time'], str) else running_timer['start_time']
-        if not start_time.tzinfo:
-            start_time = start_time.replace(tzinfo=timezone.utc)
-        running_duration = (datetime.now(timezone.utc) - start_time).total_seconds() / 3600
-        running_module_id = running_timer.get('module_id')
-    
-    # Calculate remaining hours for each module
+    # Calculate consumed hours for each module from actual timelogs (ensures accuracy)
     for module in modules:
-        # Include running timer duration in consumed hours if this is the active module
-        consumed_hours = module.get('consumed_hours', 0)
-        if running_module_id == module['id']:
-            consumed_hours += running_duration
+        # Recalculate consumed hours from timelogs to ensure accuracy
+        consumed_hours = await calculate_module_consumed_hours(module['id'], current_user.id)
         
-        # Simple calculation: remaining = allocated - consumed
+        # Calculate remaining hours: allocated - consumed
         remaining = module['allocated_hours'] - consumed_hours
-        module['remaining_hours'] = max(0, remaining)
+        module['remaining_hours'] = max(0, round(remaining, 2))
+        
+        # Update consumed_hours in response (from actual calculation)
+        module['consumed_hours'] = consumed_hours
         
         # Get project name
         project = await db.projects.find_one({"id": module['project_id']}, {"_id": 0})
