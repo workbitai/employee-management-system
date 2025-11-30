@@ -2447,14 +2447,24 @@ async def get_attendance(
             all_users_list = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
             present_user_ids = {att['user_id'] for att in attendance_list}
             
+            # Parse date string to datetime for absent entries
+            try:
+                date_obj = datetime.fromisoformat(date).replace(tzinfo=timezone.utc) if isinstance(date, str) else date
+                if not date_obj.tzinfo:
+                    date_obj = date_obj.replace(tzinfo=timezone.utc)
+            except:
+                date_obj = datetime.fromisoformat(f"{date}T00:00:00").replace(tzinfo=timezone.utc)
+            
             # Create absent entries for users who didn't check in
             for user_doc in all_users_list:
                 if user_doc['id'] not in present_user_ids:
+                    # Create datetime object for the date at midnight UTC
+                    absent_date = date_obj.replace(hour=0, minute=0, second=0, microsecond=0)
                     absent_entry = {
                         "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
                         "user_id": user_doc['id'],
-                        "date": date,
-                        "check_in": None,
+                        "date": absent_date,  # Use datetime object
+                        "check_in": absent_date,  # Required field - use same datetime for absent
                         "check_out": None,
                         "total_hours": 0.0,
                         "status": "absent"
@@ -2464,17 +2474,40 @@ async def get_attendance(
         logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
         
         for att in attendance_list:
-            # Keep date as string (YYYY-MM-DD) for consistent frontend matching
-            # Only convert check_in and check_out to datetime objects if they exist
+            # Convert date to datetime if it's a string
+            if isinstance(att.get('date'), str):
+                try:
+                    # Try parsing as ISO format first
+                    att['date'] = datetime.fromisoformat(att['date'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+                except:
+                    try:
+                        # Try parsing as YYYY-MM-DD format
+                        att['date'] = datetime.fromisoformat(f"{att['date']}T00:00:00").replace(tzinfo=timezone.utc)
+                    except Exception as e:
+                        logger.error(f"Error parsing date: {att.get('date')}, error: {e}")
+                        # Use current date as fallback
+                        att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            elif att.get('date') and not isinstance(att.get('date'), datetime):
+                # If date exists but is not datetime, try to convert
+                att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            
+            # Convert check_in string to datetime if needed
             if att.get('check_in') and isinstance(att.get('check_in'), str):
-                att['check_in'] = datetime.fromisoformat(att['check_in'])
+                try:
+                    att['check_in'] = datetime.fromisoformat(att['check_in'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+                except:
+                    att['check_in'] = datetime.now(timezone.utc)
+            
+            # Convert check_out string to datetime if needed
             if att.get('check_out') and isinstance(att.get('check_out'), str):
-                att['check_out'] = datetime.fromisoformat(att['check_out'])
-            # Date remains as string (YYYY-MM-DD) for easy comparison
+                try:
+                    att['check_out'] = datetime.fromisoformat(att['check_out'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+                except:
+                    att['check_out'] = None
             
             # Ensure status is set
             if not att.get('status'):
-                if att.get('check_in'):
+                if att.get('check_in') and att.get('check_in') != att.get('date'):
                     att['status'] = 'present'
                 else:
                     att['status'] = 'absent'
@@ -2744,13 +2777,17 @@ async def get_streams(current_user: User = Depends(get_current_user)):
 async def send_message(
     stream_id: str = Form(...),
     topic: str = Form(...),
-    message_text: str = Form(...),
+    message_text: str = Form(""),  # Allow empty string for file-only messages
     mentions: str = Form("[]"),
     reply_to: Optional[str] = Form(None),
     forwarded_from: Optional[str] = Form(None),
     files: List[UploadFile] = File([]),  # Changed to accept multiple files
     current_user: User = Depends(get_current_user)
 ):
+    # Validate: require either message_text or files
+    if not message_text and (not files or len(files) == 0):
+        raise HTTPException(status_code=422, detail="Either message_text or files must be provided")
+    
     attachments = []
     
     # Handle multiple files
