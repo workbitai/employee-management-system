@@ -2901,19 +2901,36 @@ async def get_topics(stream_id: str, current_user: User = Depends(get_current_us
 
 @api_router.put("/chat/messages/{message_id}/react")
 async def react_to_message(message_id: str, reaction: dict, current_user: User = Depends(get_current_user)):
+    """Toggle emoji reaction to a group message (add if not exists, remove if exists)"""
     message = await db.chat_messages.find_one({"id": message_id}, {"_id": 0})
     if not message:
         raise HTTPException(status_code=404, detail="Message not found")
     
     reactions = message.get('reactions', [])
-    reactions.append({
-        "emoji": reaction['emoji'],
-        "user_id": current_user.id,
-        "user_name": current_user.name
-    })
+    emoji = reaction.get('emoji')
+    
+    # Check if user already reacted with this emoji
+    existing_reaction_index = None
+    for idx, r in enumerate(reactions):
+        if r.get('user_id') == current_user.id and r.get('emoji') == emoji:
+            existing_reaction_index = idx
+            break
+    
+    if existing_reaction_index is not None:
+        # Remove reaction (unreact)
+        reactions.pop(existing_reaction_index)
+        action = "removed"
+    else:
+        # Add reaction
+        reactions.append({
+            "emoji": emoji,
+            "user_id": current_user.id,
+            "user_name": current_user.name
+        })
+        action = "added"
     
     await db.chat_messages.update_one({"id": message_id}, {"$set": {"reactions": reactions}})
-    return {"message": "Reaction added"}
+    return {"message": f"Reaction {action}", "action": action, "reactions": reactions}
 
 @api_router.get("/chat/files/{filename}")
 async def get_chat_file(filename: str):
@@ -4011,26 +4028,42 @@ async def forward_dm(
 
 @api_router.put("/chat/dm/{message_id}/react")
 async def react_to_dm(message_id: str, reaction: dict, current_user: User = Depends(get_current_user)):
-    """Add emoji reaction to a direct message"""
+    """Toggle emoji reaction to a direct message (add if not exists, remove if exists)"""
     message = await db.direct_messages.find_one({"id": message_id}, {"_id": 0})
     if not message:
         raise HTTPException(status_code=404, detail="Message not found")
     
     reactions = message.get('reactions', [])
-    reactions.append({
-        "emoji": reaction['emoji'],
-        "user_id": current_user.id,
-        "user_name": current_user.name
-    })
+    emoji = reaction.get('emoji')
+    
+    # Check if user already reacted with this emoji
+    existing_reaction_index = None
+    for idx, r in enumerate(reactions):
+        if r.get('user_id') == current_user.id and r.get('emoji') == emoji:
+            existing_reaction_index = idx
+            break
+    
+    if existing_reaction_index is not None:
+        # Remove reaction (unreact)
+        reactions.pop(existing_reaction_index)
+        action = "removed"
+    else:
+        # Add reaction
+        reactions.append({
+            "emoji": emoji,
+            "user_id": current_user.id,
+            "user_name": current_user.name
+        })
+        action = "added"
     
     await db.direct_messages.update_one(
         {"id": message_id}, 
         {"$set": {"reactions": reactions}}
     )
     
-    logger.info(f"✅ Reaction {reaction['emoji']} added to DM {message_id} by {current_user.name}")
+    logger.info(f"✅ Reaction {emoji} {action} on DM {message_id} by {current_user.name}")
     
-    return {"message": "Reaction added"}
+    return {"message": f"Reaction {action}", "action": action, "reactions": reactions}
 
 @api_router.get("/chat/dm/conversations")
 async def get_dm_conversations(current_user: User = Depends(get_current_user)):
