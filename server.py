@@ -4424,6 +4424,29 @@ async def get_dm_conversations(current_user: User = Depends(get_current_user)):
                 "unread_count": unread_count
             })
     
+    # Sort conversations: unread first (by unread count descending), then by last message time (most recent first)
+    def get_sort_key(conv):
+        unread = -(conv.get('unread_count', 0) or 0)  # Negative for descending (more unread = higher priority)
+        
+        # Handle last_message_time (can be string or datetime)
+        last_time = conv.get('last_message_time')
+        if last_time:
+            if isinstance(last_time, str):
+                try:
+                    time_val = -datetime.fromisoformat(last_time.replace('Z', '+00:00')).timestamp()
+                except:
+                    time_val = 0
+            elif isinstance(last_time, datetime):
+                time_val = -last_time.timestamp()
+            else:
+                time_val = 0
+        else:
+            time_val = 0
+        
+        return (unread, time_val)
+    
+    result.sort(key=get_sort_key)
+    
     return result
 
 # ============== FILE MANAGEMENT ==============
