@@ -1145,16 +1145,16 @@ async def update_user_salary(
     
     return {"message": "Salary updated successfully", "new_salary": new_salary}
 
-# ============== CALENDAR EVENT MANAGEMENT (CEO ONLY) ==============
+# ============== CALENDAR EVENT MANAGEMENT (CEO & MANAGER) ==============
 
 @api_router.post("/calendar/events", response_model=CalendarEvent)
 async def create_calendar_event(
     event_data: CalendarEventCreate,
     current_user: User = Depends(get_current_user)
 ):
-    """Create a calendar event (holiday, vacation, or company event). CEO only."""
-    if current_user.role != UserRole.CEO:
-        raise HTTPException(status_code=403, detail="Only CEO can create calendar events")
+    """Create a calendar event (holiday, vacation, or company event). CEO and Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can create calendar events")
     
     # Validate event_type
     if event_data.event_type not in ['holiday', 'vacation', 'event']:
@@ -1198,9 +1198,9 @@ async def update_calendar_event(
     event_data: CalendarEventUpdate,
     current_user: User = Depends(get_current_user)
 ):
-    """Update a calendar event. CEO only."""
-    if current_user.role != UserRole.CEO:
-        raise HTTPException(status_code=403, detail="Only CEO can update calendar events")
+    """Update a calendar event. CEO and Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can update calendar events")
     
     event = await db.calendar_events.find_one({"id": event_id}, {"_id": 0})
     if not event:
@@ -1222,9 +1222,9 @@ async def delete_calendar_event(
     event_id: str,
     current_user: User = Depends(get_current_user)
 ):
-    """Delete a calendar event. CEO only."""
-    if current_user.role != UserRole.CEO:
-        raise HTTPException(status_code=403, detail="Only CEO can delete calendar events")
+    """Delete a calendar event. CEO and Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can delete calendar events")
     
     result = await db.calendar_events.delete_one({"id": event_id})
     if result.deleted_count == 0:
