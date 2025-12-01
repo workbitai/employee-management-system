@@ -63,7 +63,7 @@ except Exception as e:
 # JWT Configuration
 SECRET_KEY = os.environ.get('SECRET_KEY', 'your-secret-key-change-in-production-2024')
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 1440  # 24 hours
+ACCESS_TOKEN_EXPIRE_MINUTES = 525600  # 365 days (1 year - no auto-logout, user stays logged in until manual logout)
 
 # Password hashing
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -123,6 +123,15 @@ api_router = APIRouter(prefix="/api")
 @app.head("/healthz")
 async def healthz() -> Dict[str, Any]:
     return {"ok": True, "ts": datetime.utcnow().isoformat()}
+
+# ---------- SERVER TIME (for timer calculations independent of system time changes) ----------
+@api_router.get("/time/now")
+async def get_server_time():
+    """Returns current server time in UTC ISO format. Used to make timer calculations independent of client system time changes."""
+    return {
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(timezone.utc).timestamp()
+    }
 
 # ---------- ACTIVE TIMER (stub) ----------
 @app.get("/timelogs/active")
@@ -4426,26 +4435,36 @@ async def get_dm_conversations(current_user: User = Depends(get_current_user)):
     
     # Sort conversations: unread first (by unread count descending), then by last message time (most recent first)
     def get_sort_key(conv):
-        unread = -(conv.get('unread_count', 0) or 0)  # Negative for descending (more unread = higher priority)
+        unread_count = conv.get('unread_count', 0) or 0
+        unread = -unread_count  # Negative for descending (more unread = higher priority)
         
         # Handle last_message_time (can be string or datetime)
         last_time = conv.get('last_message_time')
+        time_val = 0
         if last_time:
-            if isinstance(last_time, str):
-                try:
-                    time_val = -datetime.fromisoformat(last_time.replace('Z', '+00:00')).timestamp()
-                except:
-                    time_val = 0
-            elif isinstance(last_time, datetime):
-                time_val = -last_time.timestamp()
-            else:
+            try:
+                if isinstance(last_time, str):
+                    # Handle ISO format strings
+                    if 'Z' in last_time:
+                        dt = datetime.fromisoformat(last_time.replace('Z', '+00:00'))
+                    else:
+                        dt = datetime.fromisoformat(last_time)
+                    time_val = -dt.timestamp()
+                elif isinstance(last_time, datetime):
+                    time_val = -last_time.timestamp()
+            except Exception as e:
+                logger.warning(f"Error parsing last_message_time for conversation: {e}")
                 time_val = 0
-        else:
-            time_val = 0
         
         return (unread, time_val)
     
+    # Sort conversations: unread first (by unread count descending), then by last message time (most recent first)
     result.sort(key=get_sort_key)
+    
+    # Log sorted order for debugging
+    logger.info(f"📋 Returning {len(result)} conversations sorted by unread count and last message time")
+    for i, conv in enumerate(result[:5]):  # Log first 5
+        logger.info(f"  {i+1}. {conv.get('user_name', 'Unknown')}: unread={conv.get('unread_count', 0)}, time={conv.get('last_message_time')}")
     
     return result
 
