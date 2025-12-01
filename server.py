@@ -1425,6 +1425,142 @@ async def delete_project(project_id: str, current_user: User = Depends(get_curre
     
     return {"message": "Project deleted successfully"}
 
+@api_router.post("/projects/{project_id}/add-user")
+async def add_user_to_project(
+    project_id: str,
+    user_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """Add a user to a project. CEO and Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can add users to projects")
+    
+    # Check if project exists
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Check if user exists
+    user = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Check if user is already in project
+    if user_id in project.get('team_members', []):
+        raise HTTPException(status_code=400, detail="User is already a member of this project")
+    
+    # Add user to project
+    await db.projects.update_one(
+        {"id": project_id},
+        {"$addToSet": {"team_members": user_id}}
+    )
+    
+    # Update project stream if it exists
+    stream = await db.chat_streams.find_one({"project_id": project_id}, {"_id": 0})
+    if stream:
+        await db.chat_streams.update_one(
+            {"project_id": project_id},
+            {"$addToSet": {"members": user_id}}
+        )
+    
+    # Send notification to user
+    notification = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "sender_id": current_user.id,
+        "sender_name": current_user.name,
+        "notification_type": "project_assigned",
+        "message": f"You have been added to project '{project['name']}'",
+        "reference_id": project_id,
+        "is_read": False,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.notifications.insert_one(notification)
+    
+    # Send via WebSocket
+    notification_clean = clean_for_websocket(notification)
+    await manager.send_personal_message({
+        "type": "notification",
+        "data": notification_clean
+    }, user_id)
+    
+    return {"message": f"User '{user.get('name', user_id)}' added to project successfully"}
+
+@api_router.post("/projects/{project_id}/remove-user")
+async def remove_user_from_project(
+    project_id: str,
+    user_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """Remove a user from a project and unassign from all modules. CEO and Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can remove users from projects")
+    
+    # Check if project exists
+    project = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Check if user exists
+    user = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Check if user is in project
+    if user_id not in project.get('team_members', []):
+        raise HTTPException(status_code=400, detail="User is not a member of this project")
+    
+    # Remove user from project
+    await db.projects.update_one(
+        {"id": project_id},
+        {"$pull": {"team_members": user_id}}
+    )
+    
+    # Update project stream if it exists
+    stream = await db.chat_streams.find_one({"project_id": project_id}, {"_id": 0})
+    if stream:
+        await db.chat_streams.update_one(
+            {"project_id": project_id},
+            {"$pull": {"members": user_id}}
+        )
+    
+    # Find all modules assigned to this user in this project
+    modules = await db.modules.find({"project_id": project_id, "assigned_to": user_id}, {"_id": 0}).to_list(1000)
+    
+    # Delete all modules assigned to this user
+    if modules:
+        module_ids = [m['id'] for m in modules]
+        await db.modules.delete_many({"project_id": project_id, "assigned_to": user_id})
+        
+        # Also delete tasks associated with these modules
+        await db.tasks.delete_many({"module_id": {"$in": module_ids}})
+    
+    # Send notification to user
+    notification = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "sender_id": current_user.id,
+        "sender_name": current_user.name,
+        "notification_type": "project_removed",
+        "message": f"You have been removed from project '{project['name']}'",
+        "reference_id": project_id,
+        "is_read": False,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.notifications.insert_one(notification)
+    
+    # Send via WebSocket
+    notification_clean = clean_for_websocket(notification)
+    await manager.send_personal_message({
+        "type": "notification",
+        "data": notification_clean
+    }, user_id)
+    
+    return {
+        "message": f"User '{user.get('name', user_id)}' removed from project successfully",
+        "deleted_modules": len(modules) if modules else 0
+    }
+
 # ============== MODULE MANAGEMENT ==============
 
 @api_router.post("/modules", response_model=Module)
@@ -1493,6 +1629,28 @@ async def get_modules(project_id: Optional[str] = None, current_user: User = Dep
         if isinstance(module.get('created_at'), str):
             module['created_at'] = datetime.fromisoformat(module['created_at'])
     return modules
+
+@api_router.delete("/modules/{module_id}")
+async def delete_module(
+    module_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """Delete a module and all its tasks. CEO and Manager only."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO or Manager can delete modules")
+    
+    # Check if module exists
+    module = await db.modules.find_one({"id": module_id}, {"_id": 0})
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    
+    # Delete all tasks associated with this module
+    await db.tasks.delete_many({"module_id": module_id})
+    
+    # Delete the module
+    await db.modules.delete_one({"id": module_id})
+    
+    return {"message": "Module deleted successfully"}
 
 # ============== TASK MANAGEMENT ==============
 
