@@ -33,7 +33,15 @@ export const AuthProvider = ({ children }) => {
       setUser(response.data);
     } catch (error) {
       console.error('Failed to fetch user:', error);
-      logout();
+      // Only logout if it's an authentication error (401), not network errors
+      if (error.response?.status === 401) {
+        // Token expired or invalid - logout
+        logout();
+      } else {
+        // For other errors (network, 500, etc.), keep user logged in and retry later
+        console.warn('Non-auth error fetching user, keeping session active');
+        setLoading(false);
+      }
     } finally {
       setLoading(false);
     }

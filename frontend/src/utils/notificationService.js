@@ -79,17 +79,38 @@ class NotificationService {
     }
 
     try {
-      // Default options
+      // Try to use local icon, fallback to no icon if not available
+      let iconUrl = null;
+      
+      // Try different icon paths
+      const possiblePaths = [
+        `${window.location.origin}/assets/bitai-logo.png`,
+        `${window.location.origin}/bitai-logo.png`,
+        `${window.location.origin}/logo192.png`,
+        `${window.location.origin}/favicon.ico`
+      ];
+      
+      // Use the first path (we'll handle 404 gracefully)
+      iconUrl = possiblePaths[0];
+      
+      console.log('🖼️ Notification icon URL:', iconUrl);
+      
+      // Default options - icon is optional, notification will work without it
       const defaultOptions = {
         body: options.body || '',
-        icon: options.icon || '/assets/bitai-logo.png',
-        badge: options.badge || '/assets/bitai-logo.png',
         tag: options.tag || `notification-${Date.now()}`,
         requireInteraction: options.requireInteraction || false,
         silent: options.silent || false,
         data: options.data || {},
         timestamp: Date.now(),
       };
+      
+      // Only add icon if explicitly provided or use a data URL as fallback
+      if (options.icon) {
+        defaultOptions.icon = options.icon;
+      }
+      // Don't add icon by default to avoid 404 errors
+      // Notification will work without icon
 
       // Add image if provided
       if (options.image) {
@@ -102,7 +123,9 @@ class NotificationService {
       }
 
       // Create notification
+      console.log('🔔 Creating Notification with:', { title, options: defaultOptions });
       const notification = new Notification(title, defaultOptions);
+      console.log('✅ Notification object created:', notification);
 
       // Handle click event
       notification.onclick = (event) => {

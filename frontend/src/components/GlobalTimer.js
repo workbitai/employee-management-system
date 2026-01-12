@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Play, Pause, Square, Timer as TimerIcon, Plus } from 'lucide-react';
+import { Play, Square, Timer as TimerIcon, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -9,16 +9,21 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { toast } from 'sonner';
 import api from '../api';
 import { useAuth } from '@/context/AuthContext';
+import { formatTimeFromSeconds } from '../utils/timeFormatter';
+import { useServerTime } from '../hooks/useServerTime';
 
 const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
   const { user } = useAuth();
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedTime, setElapsedTime] = useState(0);
+  const [dailyTotalTime, setDailyTotalTime] = useState(0); // Total time for today
+  const [stoppedTimersTotal, setStoppedTimersTotal] = useState(0); // Only stopped timers (from API)
   const [showStartDialog, setShowStartDialog] = useState(false);
   const isQATester = user?.role === 'qa_tester';
   const isCEO = user?.role === 'ceo';
-  const skipProjectModule = isQATester || isCEO; // QA testers and CEO skip project/module selection
-  const [step, setStep] = useState(skipProjectModule ? 3 : 1); // Skip to step 3 (task creation) if CEO or QA
+  const isManager = user?.role === 'manager';
+  const skipProjectModule = isQATester || isCEO || isManager; // QA testers, CEO, and Managers skip project/module selection
+  const [step, setStep] = useState(skipProjectModule ? 3 : 1); // Skip to step 3 (task creation) if CEO, Manager, or QA
   const [projects, setProjects] = useState([]);
   const [myModules, setMyModules] = useState([]);
   const [selectedProject, setSelectedProject] = useState('');
@@ -26,19 +31,45 @@ const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
   const [taskName, setTaskName] = useState('');
   const [taskDescription, setTaskDescription] = useState('');
   const intervalRef = useRef(null);
+  const dailyIntervalRef = useRef(null);
+  // Use server time hook to make timer independent of system time changes
+  const { getServerTime, getServerDate } = useServerTime();
 
   useEffect(() => {
     if (activeTimer) {
       setIsRunning(activeTimer.status === 'running');
-      const startTime = new Date(activeTimer.start_time);
-      setElapsedTime(Math.floor((new Date() - startTime) / 1000));
+      
+      if (activeTimer.status === 'paused') {
+        // When paused, show the stored duration (don't calculate from start_time)
+        const pausedDuration = activeTimer.duration || 0;
+        setElapsedTime(Math.floor(pausedDuration * 3600)); // Convert hours to seconds
+      } else if (activeTimer.status === 'running') {
+        // When running, calculate current elapsed time using SERVER TIME
+        const startTime = new Date(activeTimer.start_time).getTime();
+        const now = getServerTime();
+        const currentElapsed = Math.floor((now - startTime) / 1000);
+        
+        // Add any previously accumulated duration (from pause/resume cycles)
+        const previousDuration = activeTimer.duration || 0;
+        setElapsedTime(currentElapsed + Math.floor(previousDuration * 3600));
+      }
+    } else {
+      setIsRunning(false);
+      setElapsedTime(0);
     }
   }, [activeTimer]);
 
   useEffect(() => {
-    if (isRunning) {
+    if (isRunning && activeTimer) {
+      // Recalculate elapsed time from start_time every second using SERVER TIME
       intervalRef.current = setInterval(() => {
-        setElapsedTime((prev) => prev + 1);
+        const startTime = new Date(activeTimer.start_time).getTime();
+        const now = getServerTime();
+        const currentElapsed = Math.floor((now - startTime) / 1000);
+        
+        // Add any previously accumulated duration (from pause/resume cycles)
+        const previousDuration = activeTimer.duration || 0;
+        setElapsedTime(currentElapsed + Math.floor(previousDuration * 3600));
       }, 1000);
     } else {
       if (intervalRef.current) {
@@ -51,13 +82,133 @@ const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
         clearInterval(intervalRef.current);
       }
     };
-  }, [isRunning]);
+  }, [isRunning, activeTimer]);
 
   useEffect(() => {
     if (showStartDialog && !skipProjectModule) {
       fetchMyModules();
     }
   }, [showStartDialog, skipProjectModule]);
+
+  // Fetch today's total time on component mount and when timer updates
+  useEffect(() => {
+    fetchTodaysTotalTime();
+    
+    // If timer is running, refresh Today's Total every 5 seconds to stay in sync
+    if (isRunning) {
+      const interval = setInterval(() => {
+        fetchTodaysTotalTime();
+      }, 5000); // Every 5 seconds
+      
+      return () => clearInterval(interval);
+    }
+  }, [activeTimer, isRunning]);
+
+  // Calculate today's total every second: stopped timers + current running timer
+  useEffect(() => {
+    if (!isRunning || !activeTimer) {
+      // No timer running - show only stopped timers total
+      setDailyTotalTime(stoppedTimersTotal);
+      return;
+    }
+
+    // Calculate current timer elapsed time using SERVER TIME and update every second
+    const updateTotal = () => {
+      const startTime = new Date(activeTimer.start_time).getTime();
+      const now = getServerTime(); // Use server time instead of client time
+      const currentTimerSeconds = Math.floor((now - startTime) / 1000);
+      
+      // Add any previously accumulated duration (from pause/resume)
+      const previousDuration = activeTimer.duration || 0;
+      const currentTimerTotal = currentTimerSeconds + Math.floor(previousDuration * 3600);
+      
+      // Today's Total = Stopped timers + Current running timer
+      const total = stoppedTimersTotal + currentTimerTotal;
+      setDailyTotalTime(total);
+    };
+
+    // Update immediately
+    updateTotal();
+
+    // Then update every second
+    const interval = setInterval(updateTotal, 1000);
+
+    return () => clearInterval(interval);
+  }, [stoppedTimersTotal, isRunning, activeTimer]);
+
+  // Handle visibility change (when user switches tabs or apps)
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (!document.hidden && isRunning) {
+        // User came back to the tab - refresh timer from server
+        if (onTimerUpdate) {
+          onTimerUpdate();
+        }
+        fetchTodaysTotalTime();
+      }
+    };
+
+    const handleWindowFocus = () => {
+      if (isRunning) {
+        // User focused the window - refresh timer from server
+        if (onTimerUpdate) {
+          onTimerUpdate();
+        }
+        fetchTodaysTotalTime();
+      }
+    };
+
+    // Add event listeners
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWindowFocus);
+
+    // Cleanup
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWindowFocus);
+    };
+  }, [isRunning, onTimerUpdate]);
+
+  // Periodic sync with server (every 30 seconds) to keep timer accurate
+  useEffect(() => {
+    if (isRunning) {
+      const syncInterval = setInterval(() => {
+        if (onTimerUpdate) {
+          onTimerUpdate(); // Refresh from server
+        }
+        fetchTodaysTotalTime();
+      }, 30000); // Sync every 30 seconds
+
+      return () => clearInterval(syncInterval);
+    }
+  }, [isRunning, onTimerUpdate]);
+
+  const fetchTodaysTotalTime = async () => {
+    try {
+      // Use server date instead of client date (independent of system time changes)
+      const today = getServerDate ? getServerDate() : new Date().toISOString().split('T')[0];
+      const response = await api.get(`/api/timelogs/daily-summary/${today}`);
+      
+      // Calculate total of ONLY stopped timers
+      let stoppedTotal = 0;
+      const taskSummary = response.data?.task_summary || [];
+      
+      taskSummary.forEach(task => {
+        task.entries?.forEach(entry => {
+          if (entry.status !== 'running') {
+            // Only count stopped timers
+            stoppedTotal += (entry.duration || 0);
+          }
+        });
+      });
+      
+      const stoppedSeconds = Math.floor(stoppedTotal * 3600);
+      setStoppedTimersTotal(stoppedSeconds);
+    } catch (error) {
+      console.error('Failed to fetch today\'s total time:', error);
+      setStoppedTimersTotal(0);
+    }
+  };
 
   const fetchMyModules = async () => {
     try {
@@ -163,20 +314,37 @@ const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
         toast.success('Timer started on new task');
       }
     } catch (error) {
-      toast.error(error.response?.data?.detail || 'Failed to start timer');
+      const errorMessage = error.response?.data?.detail || 'Failed to start timer';
+      
+      // Check if error is about lunch break
+      if (errorMessage.includes('Lunch Break') || errorMessage.includes('🍽️')) {
+        toast.error(errorMessage, {
+          duration: 8000,
+          style: {
+            background: '#FFF3CD',
+            color: '#856404',
+            border: '2px solid #FFC107',
+            fontSize: '15px',
+            fontWeight: '500'
+          }
+        });
+      }
+      // Check if error is about check-in requirement
+      else if (errorMessage.includes('check in')) {
+        toast.error(errorMessage, {
+          duration: 5000,
+          action: {
+            label: 'Go to Attendance',
+            onClick: () => window.location.href = '/attendance'
+          }
+        });
+      } else {
+        toast.error(errorMessage);
+      }
     }
   };
 
-  const handlePause = async () => {
-    try {
-      await api.put(`/api/timelogs/${activeTimer.id}/pause`);
-      setIsRunning(false);
-      onTimerUpdate();
-      toast.info('Timer paused');
-    } catch (error) {
-      toast.error('Failed to pause timer');
-    }
-  };
+  // Pause/Resume functionality removed - users can only Start/Stop timers
 
   const handleStop = async () => {
     try {
@@ -190,21 +358,39 @@ const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
     }
   };
 
+  // Use centralized time formatter - format as H:M:S
   const formatTime = (seconds) => {
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const secs = seconds % 60;
-    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    return formatTimeFromSeconds(seconds, true); // H:M:S format
   };
 
   return (
-    <div className="flex items-center gap-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2 shadow-sm" data-testid="global-timer">
-      <TimerIcon className={`h-5 w-5 ${isRunning ? 'text-green-600 dark:text-green-400 timer-pulse' : 'text-slate-400 dark:text-slate-500'}`} />
-      <span className="text-2xl font-mono font-bold text-slate-900 dark:text-slate-100 min-w-[120px]" data-testid="timer-display">
-        {formatTime(elapsedTime)}
-      </span>
+    <div className="flex items-center gap-6" data-testid="global-timer-container">
+      {/* Daily Total Timer - Shows total time for today - BIGGER SIZE */}
+      <div className="flex items-center gap-4 bg-blue-50 dark:bg-blue-900/20 border-2 border-blue-200 dark:border-blue-700 rounded-xl px-6 py-3 shadow-md">
+        <div className="flex flex-col items-center">
+          <span className="text-sm font-semibold text-blue-700 dark:text-blue-300 mb-2">Today's Total</span>
+          <div className="flex items-center gap-3">
+            <TimerIcon className="h-6 w-6 text-blue-600 dark:text-blue-400" />
+            <span className="text-3xl font-mono font-bold text-blue-900 dark:text-blue-100 min-w-[140px]" data-testid="daily-timer-display">
+              {formatTime(dailyTotalTime)}
+            </span>
+          </div>
+        </div>
+      </div>
 
-      <div className="flex items-center gap-2">
+      {/* Current Task Timer */}
+      <div className="flex items-center gap-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2 shadow-sm">
+        <div className="flex flex-col items-center">
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Current Task</span>
+          <div className="flex items-center gap-2">
+            <TimerIcon className={`h-4 w-4 ${isRunning ? 'text-green-600 dark:text-green-400 timer-pulse' : 'text-slate-400 dark:text-slate-500'}`} />
+            <span className="text-xl font-mono font-bold text-slate-900 dark:text-slate-100" data-testid="timer-display">
+              {formatTime(elapsedTime)}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
         {!activeTimer && (
           <Dialog open={showStartDialog} onOpenChange={(open) => {
             setShowStartDialog(open);
@@ -284,9 +470,6 @@ const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
                             </span>
                             <span className="text-blue-600 dark:text-blue-400 font-medium">
                               Consumed: {module.consumed_hours.toFixed(1)}h
-                            </span>
-                            <span className="text-orange-600 dark:text-orange-400 font-medium">
-                              Pending: {module.pending_hours.toFixed(1)}h
                             </span>
                             <span className={`font-bold ${module.remaining_hours > 0 ? 'text-green-700 dark:text-green-400' : 'text-red-700 dark:text-red-400'}`}>
                               Remaining: {module.remaining_hours.toFixed(1)}h
@@ -371,18 +554,12 @@ const GlobalTimer = ({ activeTimer, onTimerUpdate }) => {
         )}
 
         {activeTimer && isRunning && (
-          <Button size="sm" variant="outline" onClick={handlePause} data-testid="pause-timer-button">
-            <Pause className="h-4 w-4 mr-1" />
-            Pause
-          </Button>
-        )}
-
-        {activeTimer && (
           <Button size="sm" variant="destructive" onClick={handleStop} data-testid="stop-timer-button">
             <Square className="h-4 w-4 mr-1" />
             Stop
           </Button>
         )}
+        </div>
       </div>
     </div>
   );

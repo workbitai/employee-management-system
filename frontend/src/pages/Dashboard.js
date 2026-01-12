@@ -4,7 +4,7 @@ import { useAuth } from '@/context/AuthContext';
 import api from '../api';
 import { 
   LayoutDashboard, Users, FolderKanban, Timer, FileText, 
-  Calendar, MessageSquare, Bug, DollarSign, Mail, LogOut, ChevronRight, Menu, X, CalendarDays, Clock, Activity
+  Calendar, MessageSquare, Bug, DollarSign, Mail, LogOut, ChevronRight, Menu, X, CalendarDays, Clock, Activity, HardDrive
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import GlobalTimer from '@/components/GlobalTimer';
@@ -16,7 +16,6 @@ import ProjectManagement from '@/components/ProjectManagement';
 import TasksView from '@/components/TasksView';
 import DailyReports from '@/components/DailyReports';
 import AttendanceView from '@/components/AttendanceView';
-import ChatView from '@/components/ChatView';
 import BugsView from '@/components/BugsView';
 import PayrollView from '@/components/PayrollView';
 import DirectMessagesView from '@/components/DirectMessagesView';
@@ -24,6 +23,7 @@ import CalendarView from '@/components/CalendarView';
 import EstimationRequestsView from '@/components/EstimationRequestsView';
 import TimerSummaryView from '@/components/TimerSummaryView';
 import UserActivityDashboard from '@/components/UserActivityDashboard';
+import FileManagement from '@/components/FileManagement';
 
 const Dashboard = () => {
   const { user, logout } = useAuth();
@@ -38,6 +38,7 @@ const Dashboard = () => {
     { path: '/user-activity', icon: Activity, label: 'User Activity', roles: ['ceo'] },
     { path: '/calendar', icon: CalendarDays, label: 'Calendar', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/payroll', icon: DollarSign, label: 'Payroll', roles: ['ceo'] },
+    { path: '/file-management', icon: HardDrive, label: 'File Storage', roles: ['ceo', 'manager'] },
     { path: '/estimation-requests', icon: Clock, label: 'Hour Requests', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer'] },
     { path: '/projects', icon: FolderKanban, label: 'Projects', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/bugs', icon: Bug, label: 'Bug Reports', roles: ['ceo', 'manager', 'developer', 'designer', 'qa_tester'] },
@@ -46,7 +47,6 @@ const Dashboard = () => {
     { path: '/reports', icon: FileText, label: 'Daily Reports', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer'] },
     { path: '/attendance', icon: Calendar, label: 'Attendance', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/dm', icon: Mail, label: 'Messages', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
-    { path: '/chat', icon: MessageSquare, label: 'Chat', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
   ];
 
   const filteredMenuItems = menuItems.filter(item => 
@@ -196,6 +196,7 @@ const Dashboard = () => {
             {user?.role === 'ceo' && <Route path="/users" element={<UserManagement />} />}
             {user?.role === 'ceo' && <Route path="/payroll" element={<PayrollView />} />}
             {user?.role === 'ceo' && <Route path="/user-activity" element={<UserActivityDashboard />} />}
+            {['ceo', 'manager'].includes(user?.role) && <Route path="/file-management" element={<FileManagement />} />}
             <Route path="/calendar" element={<CalendarView />} />
             <Route path="/estimation-requests" element={<EstimationRequestsView />} />
             <Route path="/projects" element={<ProjectManagement />} />
@@ -205,7 +206,6 @@ const Dashboard = () => {
             <Route path="/reports" element={<DailyReports />} />
             <Route path="/attendance" element={<AttendanceView />} />
             <Route path="/dm" element={<DirectMessagesView />} />
-            <Route path="/chat" element={<ChatView />} />
           </Routes>
         </main>
       </div>

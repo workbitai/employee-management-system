@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import api from '../api';
-import { Users, FolderKanban, CheckCircle, Clock, TrendingUp, AlertCircle } from 'lucide-react';
+import { Users, FolderKanban, CheckCircle, Clock, TrendingUp, AlertCircle, Calendar } from 'lucide-react';
 import ModuleDashboard from '@/components/ModuleDashboard';
 import { safeGet } from '../api';
+import { formatTimeFromHours, formatTimeCompact } from '../utils/timeFormatter';
 
 const DashboardHome = () => {
   const { user } = useAuth();
@@ -12,18 +13,23 @@ const DashboardHome = () => {
   const [loading, setLoading] = useState(true);
   const isCEO = user?.role === 'ceo';
 
+  // Use centralized time formatter - format as H:M:S
+  const formatHoursMinutes = (decimalHours) => {
+    return formatTimeFromHours(decimalHours, true); // H:M:S format
+  };
+
   useEffect(() => {
     fetchStats();
     if (!isCEO) {
       fetchWorkHoursData();
     }
-    // Auto-refresh stats every 30 seconds
+    // Auto-refresh every 10 seconds for real-time updates (backend includes running timer)
     const interval = setInterval(() => {
       fetchStats();
       if (!isCEO) {
         fetchWorkHoursData();
       }
-    }, 30000);
+    }, 10000);  // Refresh every 10 seconds for smooth updates
 
     return () => clearInterval(interval);
   }, [isCEO]);
@@ -136,10 +142,7 @@ const DashboardHome = () => {
     );
   }
 
-  const { summary, chart_data, calendar_data, month_name } = workHoursData;
-  // Calculate max hours for chart scaling - use logged_total for display
-  const maxLoggedValue = Math.max(...chart_data.map(d => Math.max(d.required || 0, d.logged_total || 0)), 0);
-  const maxHours = Math.max(maxLoggedValue, 12); // Minimum 12 for better visualization
+  const { summary, calendar_data, month_name } = workHoursData;
 
   // Get day labels for calendar
   const getDayLabels = () => {
@@ -153,7 +156,13 @@ const DashboardHome = () => {
   };
 
   const startDay = getCalendarStartDate();
-  const daysInMonth = chart_data.length;
+  const daysInMonth = Object.keys(calendar_data).length;
+  
+  // Backend already includes running timer in completed_hours - use it directly
+  const liveCompletedHours = summary.completed_hours || 0;
+  const liveCompletionPercentage = summary.required_hours > 0 
+    ? (liveCompletedHours / summary.required_hours * 100)
+    : 0;
 
   return (
     <div className="space-y-6" data-testid="dashboard-home">
@@ -168,7 +177,19 @@ const DashboardHome = () => {
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-6">
+        {/* % of 9-Hour Day - PROMINENT DISPLAY */}
+        <div className="bg-gradient-to-br from-purple-600 to-purple-800 rounded-xl p-6 shadow-lg text-white flex flex-col items-center justify-center">
+          <Calendar className="h-10 w-10 mb-3 opacity-90" />
+          <div className="text-5xl font-bold mb-2">
+            {summary.required_hours > 0 ? ((liveCompletedHours / summary.required_hours) * 100).toFixed(0) : 0}%
+          </div>
+          <div className="text-sm font-medium opacity-90">Of 9-hour Day</div>
+          <div className="mt-3 text-xs opacity-75">
+            {formatTimeCompact(liveCompletedHours)} / {formatTimeCompact(summary.required_hours)}
+          </div>
+        </div>
+        
         {/* Required Hours */}
         <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
           <div className="flex items-center justify-between mb-4">
@@ -177,7 +198,7 @@ const DashboardHome = () => {
             </div>
           </div>
           <h3 className="text-sm font-medium text-slate-600 dark:text-slate-300 mb-1">Required Hours</h3>
-          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{summary.required_hours}h</p>
+          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{formatTimeCompact(summary.required_hours)}</p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{summary.working_days} working days</p>
         </div>
 
@@ -189,12 +210,12 @@ const DashboardHome = () => {
             </div>
           </div>
           <h3 className="text-sm font-medium text-slate-600 dark:text-slate-300 mb-1">Completed Hours</h3>
-          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{summary.completed_hours}h</p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{summary.completion_percentage}% complete</p>
+          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{formatTimeCompact(liveCompletedHours)}</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{liveCompletionPercentage.toFixed(1)}% complete</p>
           <div className="mt-3 h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
             <div
               className="h-full bg-green-500 transition-all"
-              style={{ width: `${Math.min(summary.completion_percentage, 100)}%` }}
+              style={{ width: `${Math.min(liveCompletionPercentage, 100)}%` }}
             ></div>
           </div>
         </div>
@@ -207,7 +228,7 @@ const DashboardHome = () => {
             </div>
           </div>
           <h3 className="text-sm font-medium text-slate-600 dark:text-slate-300 mb-1">Remaining Hours</h3>
-          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{summary.remaining_hours}h</p>
+          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{formatTimeCompact(summary.remaining_hours)}</p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Keep going!</p>
         </div>
 
@@ -219,177 +240,113 @@ const DashboardHome = () => {
             </div>
           </div>
           <h3 className="text-sm font-medium text-slate-600 dark:text-slate-300 mb-1">Overtime Hours</h3>
-          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{summary.overtime_hours}h</p>
+          <p className="text-3xl font-bold text-slate-900 dark:text-slate-100">{formatTimeCompact(summary.overtime_hours)}</p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Extra work logged</p>
         </div>
       </div>
 
-      {/* Chart and Calendar Row */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Monthly Work Hours Chart */}
-        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
-          <div className="flex items-center gap-2 mb-6">
-            <TrendingUp className="h-5 w-5 text-blue-900 dark:text-blue-400" />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100" style={{ fontFamily: 'Space Grotesk' }}>
-              Monthly Work Hours
-            </h3>
-          </div>
-          <div className="relative h-64">
-            {/* Chart */}
-            {chart_data.length === 0 || maxHours === 0 ? (
-              <div className="flex items-center justify-center h-full text-slate-400 dark:text-slate-500">
-                <div className="text-center">
-                  <TrendingUp className="h-12 w-12 mx-auto mb-2 opacity-50" />
-                  <p className="text-sm">No timer data available</p>
-                  <p className="text-xs mt-1">Start a timer to see your work hours chart</p>
-                </div>
-              </div>
-            ) : (
-              <div className="relative h-full flex items-end justify-between gap-0.5 px-2" style={{ height: '200px' }}>
-                {chart_data.map((day, index) => {
-                  const requiredHours = day.required || 0;
-                  const loggedHours = day.logged_total || 0; // Use total (approved + pending) for display
-                  const requiredHeight = maxHours > 0 ? (requiredHours / maxHours) * 100 : 0;
-                  const loggedHeight = maxHours > 0 ? (loggedHours / maxHours) * 100 : 0;
-                  
-                  return (
-                    <div key={index} className="flex-1 flex flex-col items-center justify-end gap-1 relative" style={{ height: '200px' }}>
-                      {/* Bars container - side by side */}
-                      <div className="w-full flex items-end justify-center gap-1" style={{ height: '200px' }}>
-                        {/* Required bar (blue) - show if it's a working day */}
-                        <div
-                          className={`rounded-t ${requiredHours > 0 ? 'bg-blue-300' : 'bg-transparent'}`}
-                          style={{ 
-                            width: '45%',
-                            height: requiredHours > 0 ? `${Math.min(requiredHeight, 100)}%` : '0%',
-                            minHeight: requiredHours > 0 ? '2px' : '0px',
-                            maxHeight: '100%'
-                          }}
-                          title={`Day ${day.day}: Required ${requiredHours}h`}
-                        ></div>
-                        {/* Logged bar (green) - show if timer was tracked */}
-                        <div
-                          className={`rounded-t ${loggedHours > 0 ? 'bg-green-500' : 'bg-transparent'}`}
-                          style={{ 
-                            width: '45%',
-                            height: loggedHours > 0 ? `${Math.min(loggedHeight, 100)}%` : '0%',
-                            minHeight: loggedHours > 0 ? '2px' : '0px',
-                            maxHeight: '100%'
-                          }}
-                          title={`Day ${day.day}: Logged ${loggedHours.toFixed(1)}h${day.pending > 0 ? ` (${day.logged.toFixed(1)}h approved, ${day.pending.toFixed(1)}h pending)` : ''}`}
-                        ></div>
-                      </div>
-                      {/* Day number - show every 5th day or if there's data */}
-                      {(day.day % 5 === 0 || loggedHours > 0 || requiredHours > 0) && (
-                        <span className="text-xs text-slate-500 dark:text-slate-400 mt-1">{day.day}</span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {/* Y-axis labels - only show if chart has data */}
-            {chart_data.length > 0 && maxHours > 0 && (
-              <>
-                {/* Horizontal line at 9 hours */}
-                {maxHours >= 9 && (
-                  <div
-                    className="absolute left-0 right-0 border-t border-dashed border-slate-300 dark:border-slate-600 z-0"
-                    style={{ bottom: `${(9 / Math.max(maxHours, 12)) * 200}px` }}
-                  ></div>
-                )}
-                {/* Y-axis labels */}
-                <div className="absolute left-0 top-0 bottom-0 flex flex-col justify-between text-xs text-slate-500 dark:text-slate-400 pr-2 pointer-events-none">
-                  {[12, 9, 6, 3, 0].filter(val => val <= maxHours).map((val) => (
-                    <span key={val}>{val}</span>
-                  ))}
-                </div>
-                {/* X-axis label */}
-                <div className="absolute bottom-0 left-0 right-0 text-center text-xs text-slate-500 dark:text-slate-400 -mb-6">
-                  Days
-                </div>
-              </>
-            )}
-          </div>
-          {/* Legend */}
-          <div className="flex gap-4 justify-center mt-4">
-            <div className="flex items-center gap-2">
-              <div className="w-4 h-4 bg-blue-300 rounded"></div>
-              <span className="text-sm text-slate-600 dark:text-slate-300">Required</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="w-4 h-4 bg-green-500 rounded"></div>
-              <span className="text-sm text-slate-600 dark:text-slate-300">Logged</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Calendar */}
-        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
-          <div className="flex items-center gap-2 mb-6">
-            <Clock className="h-5 w-5 text-blue-900 dark:text-blue-400" />
-            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100" style={{ fontFamily: 'Space Grotesk' }}>
+      {/* Calendar - Improved Design */}
+      <div className="max-w-4xl mx-auto">
+        <div className="bg-white dark:bg-slate-800 rounded-xl p-6 md:p-8 shadow-lg border border-slate-200 dark:border-slate-700">
+          <div className="flex items-center justify-center gap-3 mb-6">
+            <Calendar className="h-5 w-5 md:h-6 md:w-6 text-blue-900 dark:text-blue-400" />
+            <h3 className="text-xl md:text-2xl font-bold text-slate-900 dark:text-slate-100" style={{ fontFamily: 'Space Grotesk' }}>
               {month_name}
             </h3>
           </div>
-          <div className="grid grid-cols-7 gap-1">
+          
+          {/* Calendar Grid */}
+          <div className="grid grid-cols-7 gap-1.5 md:gap-2">
             {/* Day headers */}
             {getDayLabels().map((day, index) => (
-              <div key={index} className="text-center text-xs font-semibold text-slate-600 dark:text-slate-400 py-2">
+              <div 
+                key={index} 
+                className="text-center text-xs md:text-sm font-semibold text-slate-600 dark:text-slate-400 py-2 px-1"
+              >
                 {day}
               </div>
             ))}
+            
             {/* Empty cells for days before month starts */}
             {Array.from({ length: startDay }).map((_, index) => (
               <div key={`empty-${index}`} className="aspect-square"></div>
             ))}
+            
             {/* Calendar days */}
             {Array.from({ length: daysInMonth }).map((_, index) => {
               const day = index + 1;
               const dayData = calendar_data[day] || { type: 'regular', hours: 0 };
-              const bgColor =
-                dayData.type === 'sunday'
-                  ? 'bg-slate-200 dark:bg-slate-700'
-                  : dayData.type === 'holiday'
-                  ? 'bg-yellow-100 dark:bg-yellow-900/30'
-                  : dayData.type === 'worked'
-                  ? 'bg-green-100 dark:bg-green-900/30'
-                  : 'bg-white dark:bg-slate-900/50';
-              const textColor =
-                dayData.type === 'sunday'
-                  ? 'text-slate-600 dark:text-slate-400'
-                  : dayData.type === 'holiday'
-                  ? 'text-yellow-800 dark:text-yellow-300'
-                  : dayData.type === 'worked'
-                  ? 'text-green-800 dark:text-green-300'
-                  : 'text-slate-900 dark:text-slate-100';
+              
+              const today = new Date().getDate();
+              const isToday = day === today && workHoursData.month === new Date().getMonth() + 1;
+              const displayHours = dayData.hours;
+              
+              const dayPercentage = displayHours > 0 ? ((displayHours / 9) * 100).toFixed(0) : 0;
+              
+              // Better color scheme
+              let bgColor, borderColor, textColor;
+              
+              if (isToday) {
+                bgColor = 'bg-blue-500 dark:bg-blue-600';
+                borderColor = 'border-blue-600 dark:border-blue-700';
+                textColor = 'text-white';
+              } else if (dayData.type === 'sunday') {
+                bgColor = 'bg-slate-100 dark:bg-slate-700';
+                borderColor = 'border-slate-300 dark:border-slate-600';
+                textColor = 'text-slate-600 dark:text-slate-400';
+              } else if (dayData.type === 'holiday') {
+                bgColor = 'bg-yellow-100 dark:bg-yellow-900/30';
+                borderColor = 'border-yellow-300 dark:border-yellow-700';
+                textColor = 'text-yellow-800 dark:text-yellow-300';
+              } else if (displayHours > 0) {
+                bgColor = 'bg-green-50 dark:bg-green-900/20';
+                borderColor = 'border-green-300 dark:border-green-700';
+                textColor = 'text-slate-900 dark:text-slate-100';
+              } else {
+                bgColor = 'bg-white dark:bg-slate-900/50';
+                borderColor = 'border-slate-200 dark:border-slate-700';
+                textColor = 'text-slate-700 dark:text-slate-300';
+              }
 
               return (
                 <div
                   key={day}
-                  className={`aspect-square border border-slate-200 dark:border-slate-700 rounded-lg p-1 flex flex-col items-center justify-center ${bgColor}`}
+                  className={`aspect-square border-2 ${borderColor} rounded-lg p-1.5 md:p-2 flex flex-col items-center justify-center ${bgColor} hover:shadow-md hover:scale-105 transition-all cursor-pointer relative`}
+                  title={displayHours > 0 ? `${formatTimeCompact(displayHours)} (${dayPercentage}% of 9h)` : dayData.type === 'holiday' ? 'Holiday' : dayData.type === 'sunday' ? 'Sunday' : 'No work logged'}
                 >
-                  <span className={`text-sm font-medium ${textColor}`}>{day}</span>
-                  {dayData.hours > 0 && (
-                    <span className="text-xs font-bold text-slate-700 dark:text-slate-300">{dayData.hours}h</span>
+                  <span className={`text-sm md:text-base font-bold ${textColor}`}>
+                    {day}
+                  </span>
+                  {displayHours > 0 && !isToday && (
+                    <span className="text-[10px] md:text-xs font-semibold text-green-600 dark:text-green-400 mt-0.5">
+                      {formatTimeCompact(displayHours)}
+                    </span>
+                  )}
+                  {isToday && (
+                    <span className="absolute -top-1 -right-1 w-2 h-2 bg-blue-600 rounded-full"></span>
                   )}
                 </div>
               );
             })}
           </div>
+          
           {/* Legend */}
-          <div className="flex gap-4 justify-center mt-4">
+          <div className="flex flex-wrap gap-4 md:gap-6 justify-center mt-6 pt-4 border-t border-slate-200 dark:border-slate-700">
             <div className="flex items-center gap-2">
-              <div className="w-4 h-4 bg-green-100 dark:bg-green-900/30 border border-green-300 dark:border-green-700 rounded"></div>
-              <span className="text-xs text-slate-600 dark:text-slate-300">Worked</span>
+              <div className="w-4 h-4 md:w-5 md:h-5 bg-green-50 dark:bg-green-900/20 border-2 border-green-300 dark:border-green-700 rounded"></div>
+              <span className="text-xs md:text-sm font-medium text-slate-700 dark:text-slate-300">Work Days</span>
             </div>
             <div className="flex items-center gap-2">
-              <div className="w-4 h-4 bg-yellow-100 dark:bg-yellow-900/30 border border-yellow-300 dark:border-yellow-700 rounded"></div>
-              <span className="text-xs text-slate-600 dark:text-slate-300">Holiday</span>
+              <div className="w-4 h-4 md:w-5 md:h-5 bg-yellow-100 dark:bg-yellow-900/30 border-2 border-yellow-300 dark:border-yellow-700 rounded"></div>
+              <span className="text-xs md:text-sm font-medium text-slate-700 dark:text-slate-300">Holidays</span>
             </div>
             <div className="flex items-center gap-2">
-              <div className="w-4 h-4 bg-slate-200 dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded"></div>
-              <span className="text-xs text-slate-600 dark:text-slate-300">Sunday</span>
+              <div className="w-4 h-4 md:w-5 md:h-5 bg-slate-100 dark:bg-slate-700 border-2 border-slate-300 dark:border-slate-600 rounded"></div>
+              <span className="text-xs md:text-sm font-medium text-slate-700 dark:text-slate-300">Sundays</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="w-4 h-4 md:w-5 md:h-5 bg-blue-500 dark:bg-blue-600 border-2 border-blue-600 dark:border-blue-700 rounded"></div>
+              <span className="text-xs md:text-sm font-medium text-blue-600 dark:text-blue-400">Today</span>
             </div>
           </div>
         </div>

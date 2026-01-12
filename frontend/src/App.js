@@ -23,6 +23,22 @@ const ProtectedRoute = ({ children }) => {
   return user ? children : <Navigate to="/login" replace />;
 };
 
+// Route guard to prevent authenticated users from accessing login page
+const PublicRoute = ({ children }) => {
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gray-50 dark:bg-slate-950">
+        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-900 dark:border-blue-600"></div>
+      </div>
+    );
+  }
+
+  // If user is authenticated, redirect to dashboard
+  return user ? <Navigate to="/" replace /> : children;
+};
+
 function AppContent() {
   useEffect(() => {
     // Removed: api.get('/healthz').then(() => console.log('Backend connected'));
@@ -31,7 +47,14 @@ function AppContent() {
   return (
     <div className="App">
       <Routes>
-        <Route path="/login" element={<LoginPage />} />
+        <Route 
+          path="/login" 
+          element={
+            <PublicRoute>
+              <LoginPage />
+            </PublicRoute>
+          } 
+        />
         <Route
           path="/*"
           element={
@@ -49,7 +72,7 @@ function AppContent() {
 function App() {
   return (
     <ThemeProvider>
-      <BrowserRouter basename={process.env.REACT_APP_BASE_PATH}>
+      <BrowserRouter basename={process.env.REACT_APP_BASE_PATH || '/employee/reporting'}>
         <AuthProvider>
           <WebSocketProvider>
             <AppContent />

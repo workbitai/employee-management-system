@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui/button';
@@ -13,8 +13,39 @@ const LoginPage = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const { login } = useAuth();
+  const { login, user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
+
+  // Prevent authenticated users from accessing login page (including back button)
+  useEffect(() => {
+    if (!authLoading && user) {
+      // User is already logged in, redirect to dashboard
+      navigate('/', { replace: true });
+    }
+  }, [user, authLoading, navigate]);
+
+  // Prevent browser back button from showing login page when user is authenticated
+  useEffect(() => {
+    const handlePopState = (event) => {
+      if (user) {
+        // If user is authenticated and tries to go back, prevent it and redirect to dashboard
+        navigate('/', { replace: true });
+        // Push current state to prevent back navigation
+        window.history.pushState(null, '', '/');
+      }
+    };
+
+    // Push current state to prevent back navigation to login
+    if (user) {
+      window.history.pushState(null, '', '/');
+    }
+
+    window.addEventListener('popstate', handlePopState);
+    
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [user, navigate]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -23,13 +54,27 @@ const LoginPage = () => {
     try {
       await login(email, password);
       toast.success('Login successful!');
-      navigate('/');
+      navigate('/', { replace: true });
     } catch (error) {
       toast.error(error.response?.data?.detail || 'Login failed');
     } finally {
       setLoading(false);
     }
   };
+
+  // Show loading while checking authentication
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-50 via-blue-50 to-slate-100 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950">
+        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-900 dark:border-blue-600"></div>
+      </div>
+    );
+  }
+
+  // Don't render login form if user is already authenticated
+  if (user) {
+    return null; // Will redirect via useEffect
+  }
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-50 via-blue-50 to-slate-100 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 p-4">

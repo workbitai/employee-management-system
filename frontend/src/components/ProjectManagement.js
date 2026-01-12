@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import api from '../api';
-import { Plus, FolderKanban, Package, Trash2, Users, User, Calendar, FileText } from 'lucide-react';
+import { Plus, FolderKanban, Package, Trash2, Users, User, Calendar, FileText, UserPlus, UserMinus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import ImprovedProjectCreation from '@/components/ImprovedProjectCreation';
 import { Input } from '@/components/ui/input';
@@ -25,6 +25,8 @@ const ProjectManagement = () => {
   const [showImprovedCreation, setShowImprovedCreation] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingProjectDetails, setLoadingProjectDetails] = useState(false);
+  const [showAddUserDialog, setShowAddUserDialog] = useState(false);
+  const [selectedUserToAdd, setSelectedUserToAdd] = useState('');
 
   const [projectForm, setProjectForm] = useState({
     name: '',
@@ -162,6 +164,78 @@ const ProjectManagement = () => {
       }
     } catch (error) {
       toast.error('Failed to create module');
+    }
+  };
+
+  const handleAddUserToProject = async () => {
+    if (!selectedUserToAdd) {
+      toast.error('Please select a user to add');
+      return;
+    }
+    
+    if (!selectedProjectDetails) {
+      toast.error('No project selected');
+      return;
+    }
+
+    try {
+      await api.post(`/api/projects/${selectedProjectDetails.id}/add-user`, null, {
+        params: { user_id: selectedUserToAdd }
+      });
+      toast.success('User added to project successfully');
+      setShowAddUserDialog(false);
+      setSelectedUserToAdd('');
+      // Refresh project details
+      handleProjectClick(selectedProjectDetails.id);
+      fetchProjects();
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to add user to project');
+    }
+  };
+
+  const handleRemoveUserFromProject = async (userId, userName) => {
+    if (!window.confirm(`Are you sure you want to remove ${userName} from this project? All modules assigned to this user will also be deleted.`)) {
+      return;
+    }
+
+    if (!selectedProjectDetails) {
+      toast.error('No project selected');
+      return;
+    }
+
+    try {
+      const response = await api.post(`/api/projects/${selectedProjectDetails.id}/remove-user`, null, {
+        params: { user_id: userId }
+      });
+      const deletedModules = response.data?.deleted_modules || 0;
+      toast.success(`User removed successfully${deletedModules > 0 ? `. ${deletedModules} module(s) deleted.` : ''}`);
+      // Refresh project details
+      handleProjectClick(selectedProjectDetails.id);
+      fetchProjects();
+      if (selectedProject) {
+        fetchModules(selectedProject);
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to remove user from project');
+    }
+  };
+
+  const handleDeleteModule = async (moduleId, moduleName) => {
+    if (!window.confirm(`Are you sure you want to delete module "${moduleName}"? All tasks in this module will also be deleted.`)) {
+      return;
+    }
+
+    try {
+      await api.delete(`/api/modules/${moduleId}`);
+      toast.success('Module deleted successfully');
+      if (selectedProject) {
+        fetchModules(selectedProject);
+      }
+      if (selectedProjectDetails) {
+        handleProjectClick(selectedProjectDetails.id);
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to delete module');
     }
   };
 
@@ -445,11 +519,25 @@ const ProjectManagement = () => {
                   className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700 card-hover"
                   data-testid={`module-card-${module.id}`}
                 >
-                  <div className="flex items-center gap-3 mb-4">
-                    <div className="bg-green-100 dark:bg-green-900/30 rounded-lg p-3">
-                      <Package className="h-6 w-6 text-green-900 dark:text-green-400" />
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="flex items-center gap-3">
+                      <div className="bg-green-100 dark:bg-green-900/30 rounded-lg p-3">
+                        <Package className="h-6 w-6 text-green-900 dark:text-green-400" />
+                      </div>
+                      <h3 className="font-bold text-slate-900 dark:text-slate-100">{module.name}</h3>
                     </div>
-                    <h3 className="font-bold text-slate-900 dark:text-slate-100">{module.name}</h3>
+                    {(user?.role === 'ceo' || user?.role === 'manager') && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteModule(module.id, module.name);
+                        }}
+                        className="p-2 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+                        title="Delete module"
+                      >
+                        <Trash2 className="h-4 w-4 text-red-600 dark:text-red-400" />
+                      </button>
+                    )}
                   </div>
                   <p className="text-sm text-slate-600 dark:text-slate-300 mb-4 line-clamp-2">{module.description || 'No description'}</p>
                   <div className="space-y-2">
@@ -563,13 +651,27 @@ const ProjectManagement = () => {
               </div>
 
               {/* Team Members */}
-              {selectedProjectDetails.team_members_details && selectedProjectDetails.team_members_details.length > 0 && (
-                <div>
-                  <div className="flex items-center gap-2 mb-4">
+              <div>
+                <div className="flex items-center justify-between mb-4">
+                  <div className="flex items-center gap-2">
                     <Users className="h-5 w-5 text-slate-600 dark:text-slate-400" />
                     <h3 className="font-semibold text-slate-900 dark:text-slate-100">Team Members</h3>
-                    <span className="text-sm text-slate-500 dark:text-slate-400">({selectedProjectDetails.team_members_details.length})</span>
+                    <span className="text-sm text-slate-500 dark:text-slate-400">
+                      ({selectedProjectDetails.team_members_details?.length || 0})
+                    </span>
                   </div>
+                  {(user?.role === 'ceo' || user?.role === 'manager') && (
+                    <Button
+                      size="sm"
+                      onClick={() => setShowAddUserDialog(true)}
+                      className="bg-blue-900 hover:bg-blue-800"
+                    >
+                      <UserPlus className="h-4 w-4 mr-2" />
+                      Add User
+                    </Button>
+                  )}
+                </div>
+                {selectedProjectDetails.team_members_details && selectedProjectDetails.team_members_details.length > 0 ? (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {selectedProjectDetails.team_members_details.map((member) => (
                       <div
@@ -585,11 +687,27 @@ const ProjectManagement = () => {
                             {member.role?.replace('_', ' ') || 'Member'}
                           </p>
                         </div>
+                        {(user?.role === 'ceo' || user?.role === 'manager') && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveUserFromProject(member.id, member.name);
+                            }}
+                            className="p-2 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+                            title="Remove user from project"
+                          >
+                            <UserMinus className="h-4 w-4 text-red-600 dark:text-red-400" />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                ) : (
+                  <div className="text-center py-8 text-slate-500 dark:text-slate-400">
+                    No team members yet. Add users to get started.
+                  </div>
+                )}
+              </div>
 
               {/* Project Creator */}
               {selectedProjectDetails.created_by_user && (
@@ -649,6 +767,54 @@ const ProjectManagement = () => {
           ) : (
             <div className="text-center py-12 text-slate-500 dark:text-slate-400">No project details available</div>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Add User Dialog */}
+      <Dialog open={showAddUserDialog} onOpenChange={setShowAddUserDialog}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Add User to Project</DialogTitle>
+            <DialogDescription>Select a user to add to this project</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div>
+              <Label>Select User *</Label>
+              <Select
+                value={selectedUserToAdd}
+                onValueChange={setSelectedUserToAdd}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Select a user to add" />
+                </SelectTrigger>
+                <SelectContent>
+                  {users
+                    .filter(u => {
+                      // Filter out users already in the project
+                      const existingMemberIds = selectedProjectDetails?.team_members_details?.map(m => m.id) || [];
+                      return !existingMemberIds.includes(u.id);
+                    })
+                    .filter(u => ['developer', 'designer', 'qa_tester', 'team_lead', 'manager'].includes(u.role))
+                    .map((user) => (
+                      <SelectItem key={user.id} value={user.id}>
+                        {user.name} ({user.role.replace('_', ' ').toUpperCase()})
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => {
+                setShowAddUserDialog(false);
+                setSelectedUserToAdd('');
+              }}>
+                Cancel
+              </Button>
+              <Button onClick={handleAddUserToProject} className="bg-blue-900 hover:bg-blue-800">
+                Add User
+              </Button>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </div>

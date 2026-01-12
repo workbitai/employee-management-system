@@ -84,7 +84,7 @@ const ModuleDashboard = () => {
   };
 
   const getProgressPercentage = (module) => {
-    return Math.min(((module.consumed_hours + module.pending_hours) / module.allocated_hours) * 100, 100);
+    return Math.min((module.consumed_hours / module.allocated_hours) * 100, 100);
   };
 
   const getStatusColor = (module) => {
@@ -160,7 +160,7 @@ const ModuleDashboard = () => {
                   </div>
 
                   {/* Hours Breakdown */}
-                  <div className="grid grid-cols-4 gap-3 mb-3">
+                  <div className="grid grid-cols-3 gap-3 mb-3">
                     <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-600">
                       <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">Allocated</div>
                       <div className="text-lg font-bold text-slate-900 dark:text-slate-100">{module.allocated_hours}h</div>
@@ -168,10 +168,6 @@ const ModuleDashboard = () => {
                     <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-green-200 dark:border-green-700">
                       <div className="text-xs text-green-600 dark:text-green-400 mb-1">Consumed</div>
                       <div className="text-lg font-bold text-green-700 dark:text-green-400">{module.consumed_hours.toFixed(1)}h</div>
-                    </div>
-                    <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-orange-200 dark:border-orange-700">
-                      <div className="text-xs text-orange-600 dark:text-orange-400 mb-1">Pending</div>
-                      <div className="text-lg font-bold text-orange-700 dark:text-orange-400">{(module.display_pending_hours !== undefined ? module.display_pending_hours : module.pending_hours).toFixed(1)}h</div>
                     </div>
                     <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-blue-200 dark:border-blue-700">
                       <div className="text-xs text-blue-600 dark:text-blue-400 mb-1">Remaining</div>

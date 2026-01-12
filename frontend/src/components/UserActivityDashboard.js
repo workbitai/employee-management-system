@@ -12,13 +12,15 @@ import {
   TrendingUp,
   CheckCircle,
   XCircle,
-  AlertCircle
+  AlertCircle,
+  Square
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { toast } from 'sonner';
+import { toISTTimeString } from '../utils/timezone';
 
 const UserActivityDashboard = () => {
   const { user } = useAuth();
@@ -76,11 +78,8 @@ const UserActivityDashboard = () => {
 
   const formatTime = (timestamp) => {
     if (!timestamp) return 'N/A';
-    return new Date(timestamp).toLocaleTimeString('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit'
-    });
+    // Use IST timezone utility
+    return toISTTimeString(timestamp);
   };
 
   const formatDuration = (hours) => {
@@ -98,6 +97,25 @@ const UserActivityDashboard = () => {
         return 'text-red-600 bg-red-50 dark:bg-red-900/20';
       default:
         return 'text-gray-600 bg-gray-50 dark:bg-gray-900/20';
+    }
+  };
+
+  const handleStopUserTimer = async (userId, userName) => {
+    if (!window.confirm(`Are you sure you want to stop ${userName}'s active timer?`)) {
+      return;
+    }
+
+    try {
+      await api.put(`/api/users/${userId}/stop-timer`);
+      toast.success(`${userName}'s timer has been stopped`);
+      
+      // Refresh the data
+      fetchUsersSummary();
+      if (selectedUser && selectedUser.user_id === userId) {
+        fetchUserActivity(userId, selectedDate);
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to stop timer');
     }
   };
 
@@ -194,12 +212,28 @@ const UserActivityDashboard = () => {
                         <span className="text-slate-600 dark:text-slate-400">
                           {u.total_hours_today > 0 ? `${formatDuration(u.total_hours_today)}` : 'No hours'}
                         </span>
-                        {u.active_tasks > 0 && (
-                          <span className="text-blue-600 dark:text-blue-400 flex items-center gap-1">
-                            <Timer className="h-3 w-3" />
-                            {u.active_tasks} active
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {u.active_tasks > 0 && (
+                            <>
+                              <span className="text-blue-600 dark:text-blue-400 flex items-center gap-1">
+                                <Timer className="h-3 w-3" />
+                                {u.active_tasks} active
+                              </span>
+                              <Button
+                                size="sm"
+                                variant="destructive"
+                                className="h-6 px-2 text-xs"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleStopUserTimer(u.user_id, u.name);
+                                }}
+                                title="Stop user's timer"
+                              >
+                                <Square className="h-3 w-3" />
+                              </Button>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </button>
                   ))}
@@ -290,18 +324,6 @@ const UserActivityDashboard = () => {
                             {formatDuration(userActivity.timer_summary.total_hours)}
                           </div>
                           <div className="text-xs text-slate-600 dark:text-slate-400 mt-1">Total Hours</div>
-                        </div>
-                        <div className="text-center p-3 bg-green-50 dark:bg-green-900/20 rounded-lg">
-                          <div className="text-2xl font-bold text-green-600">
-                            {formatDuration(userActivity.timer_summary.approved_hours)}
-                          </div>
-                          <div className="text-xs text-slate-600 dark:text-slate-400 mt-1">Approved</div>
-                        </div>
-                        <div className="text-center p-3 bg-yellow-50 dark:bg-yellow-900/20 rounded-lg">
-                          <div className="text-2xl font-bold text-yellow-600">
-                            {formatDuration(userActivity.timer_summary.pending_hours)}
-                          </div>
-                          <div className="text-xs text-slate-600 dark:text-slate-400 mt-1">Pending</div>
                         </div>
                         <div className="text-center p-3 bg-blue-50 dark:bg-blue-900/20 rounded-lg">
                           <div className="text-2xl font-bold text-blue-600">
@@ -410,22 +432,36 @@ const UserActivityDashboard = () => {
                                   </div>
                                   
                                   {/* Time Details */}
-                                  <div className="flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400 mt-3 pt-3 border-t border-slate-200 dark:border-slate-600">
-                                    <span className="flex items-center gap-1">
-                                      <Clock className="h-3 w-3" />
-                                      Start: {formatTime(entry.start_time)}
-                                    </span>
-                                    {entry.end_time && (
-                                      <>
-                                        <span>•</span>
-                                        <span className="flex items-center gap-1">
-                                          <Clock className="h-3 w-3" />
-                                          End: {formatTime(entry.end_time)}
-                                        </span>
-                                      </>
+                                  <div className="flex items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400 mt-3 pt-3 border-t border-slate-200 dark:border-slate-600">
+                                    <div className="flex items-center gap-4">
+                                      <span className="flex items-center gap-1">
+                                        <Clock className="h-3 w-3" />
+                                        Start: {formatTime(entry.start_time)}
+                                      </span>
+                                      {entry.end_time && (
+                                        <>
+                                          <span>•</span>
+                                          <span className="flex items-center gap-1">
+                                            <Clock className="h-3 w-3" />
+                                            End: {formatTime(entry.end_time)}
+                                          </span>
+                                        </>
+                                      )}
+                                      <span>•</span>
+                                      <span className="capitalize font-medium">{entry.status || 'completed'}</span>
+                                    </div>
+                                    {entry.status === 'running' && (
+                                      <Button
+                                        size="sm"
+                                        variant="destructive"
+                                        className="h-7 px-3"
+                                        onClick={() => handleStopUserTimer(selectedUser.user_id, selectedUser.name)}
+                                        title="Stop this timer"
+                                      >
+                                        <Square className="h-3 w-3 mr-1" />
+                                        Stop Timer
+                                      </Button>
                                     )}
-                                    <span>•</span>
-                                    <span className="capitalize font-medium">{entry.status || 'completed'}</span>
                                   </div>
                                 </div>
                               ))}

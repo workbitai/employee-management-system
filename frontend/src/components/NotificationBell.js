@@ -114,6 +114,7 @@ const NotificationBell = () => {
         navigate('/projects');
         break;
       case 'report_submitted':
+      case 'daily_report':
         navigate('/reports');
         break;
       case 'attendance_reminder':
@@ -275,6 +276,8 @@ const NotificationBell = () => {
         return 'New Project Created';
       case 'report_submitted':
         return 'Report Submitted';
+      case 'daily_report':
+        return 'New Daily Report';
       case 'attendance_reminder':
         return 'Attendance Reminder';
       default:
@@ -328,6 +331,9 @@ const NotificationBell = () => {
         return '✔️';
       case 'project_assigned':
         return '📁';
+      case 'report_submitted':
+      case 'daily_report':
+        return '📝';
       default:
         return '🔔';
     }
@@ -368,39 +374,16 @@ const NotificationBell = () => {
             </Button>
           )}
         </div>
-        <div className="p-3 border-b bg-slate-50 space-y-2">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Bell className="h-4 w-4 text-slate-600" />
-              <span className="text-sm text-slate-700">Desktop Notifications</span>
-            </div>
-            <Switch
-              checked={desktopNotificationsEnabled}
-              onCheckedChange={toggleDesktopNotifications}
-              className="data-[state=checked]:bg-blue-600"
-            />
+        <div className="flex items-center justify-between p-3 border-b bg-slate-50">
+          <div className="flex items-center gap-2">
+            <Bell className="h-4 w-4 text-slate-600" />
+            <span className="text-sm text-slate-700">Desktop Notifications</span>
           </div>
-          {desktopNotificationsEnabled && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="w-full text-xs"
-              onClick={(e) => {
-                e.stopPropagation();
-                // Test notification
-                const testNotif = {
-                  id: 'test-' + Date.now(),
-                  notification_type: 'dm',
-                  message: 'This is a test notification! If you see this, desktop notifications are working.',
-                  created_at: new Date().toISOString()
-                };
-                showDesktopNotification(testNotif);
-                toast.info('Test notification sent! Check your desktop.');
-              }}
-            >
-              🧪 Test Desktop Notification
-            </Button>
-          )}
+          <Switch
+            checked={desktopNotificationsEnabled}
+            onCheckedChange={toggleDesktopNotifications}
+            className="data-[state=checked]:bg-blue-600"
+          />
         </div>
         <ScrollArea className="h-96">
           <div className="p-2">

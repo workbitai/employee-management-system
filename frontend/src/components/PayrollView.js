@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import api from '../api';
-import { IndianRupee, Download, Clock, CheckCircle, XCircle, Edit, Users } from 'lucide-react';
+import { IndianRupee, Download, Clock, Edit, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -8,6 +8,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from 
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { toast } from 'sonner';
+import { toISTTimeString, toISTDateString } from '../utils/timezone';
+import { formatTimeCompact } from '../utils/timeFormatter';
 
 const PayrollView = () => {
   const [payrollData, setPayrollData] = useState([]);
@@ -46,16 +48,16 @@ const PayrollView = () => {
       // Fetch payroll data
       const response = await api.get(`/api/payroll/users?month=${selectedMonth}`);
       
-      // Calculate hourly rates based on working days
+      // Backend now returns total_hours and required_hours, use them directly
       const enhancedPayrollData = response.data.map(user => {
-        const workingHours = workingDaysResponse.data.working_days * 9; // 9 hours per working day
-        const calculatedHourlyRate = user.salary ? (user.salary / workingHours).toFixed(2) : 0;
+        // Use hourly_rate from backend if available, otherwise calculate
+        const hourlyRate = user.hourly_rate || (user.salary && user.required_hours ? (user.salary / user.required_hours).toFixed(2) : 0);
         
         return {
           ...user,
-          calculated_hourly_rate: parseFloat(calculatedHourlyRate),
-          working_days: workingDaysResponse.data.working_days,
-          working_hours: workingHours
+          calculated_hourly_rate: parseFloat(hourlyRate),
+          working_days: user.working_days || workingDaysResponse.data.working_days,
+          working_hours: user.required_hours || (workingDaysResponse.data.working_days * 9)
         };
       });
       
@@ -84,30 +86,7 @@ const PayrollView = () => {
     }
   };
 
-  const handleApproveTimer = async (timelogId) => {
-    try {
-      await api.put(`/api/payroll/approve-timer/${timelogId}`);
-      toast.success('Timer approved');
-      fetchTimesheet(selectedUser.user_id);
-      fetchPayrollData();
-    } catch (error) {
-      toast.error('Failed to approve timer');
-    }
-  };
-
-  const handleRejectTimer = async (timelogId) => {
-    const reason = prompt('Enter rejection reason:');
-    if (!reason) return;
-
-    try {
-      await api.put(`/api/payroll/reject-timer/${timelogId}?reason=${encodeURIComponent(reason)}`);
-      toast.success('Timer rejected');
-      fetchTimesheet(selectedUser.user_id);
-      fetchPayrollData();
-    } catch (error) {
-      toast.error('Failed to reject timer');
-    }
-  };
+  // Approval/reject functions removed - all timers are automatically counted now
 
   const handleUpdateRate = async () => {
     try {
@@ -141,14 +120,13 @@ const PayrollView = () => {
   };
 
   const exportToCSV = () => {
-    const headers = ['Name', 'Email', 'Role', 'Hourly Rate', 'Approved Hours', 'Pending Hours', 'Computed Salary'];
+    const headers = ['Name', 'Email', 'Role', 'Hourly Rate', 'Total Hours', 'Computed Salary'];
     const rows = payrollData.map(user => [
       user.user_name,
       user.email,
       user.role,
       user.hourly_rate,
-      user.approved_hours,
-      user.pending_hours,
+      user.total_hours || 0,
       user.computed_salary
     ]);
 
@@ -169,8 +147,8 @@ const PayrollView = () => {
     );
   }
 
-  const totalApprovedHours = payrollData.reduce((sum, user) => sum + user.approved_hours, 0);
-  const totalPendingHours = payrollData.reduce((sum, user) => sum + user.pending_hours, 0);
+  const totalHours = payrollData.reduce((sum, user) => sum + (user.total_hours || 0), 0);
+  const totalRequiredHours = payrollData.length > 0 ? (payrollData[0].required_hours || 0) * payrollData.length : 0;
   const totalPayroll = payrollData.reduce((sum, user) => sum + user.computed_salary, 0);
 
   return (
@@ -206,18 +184,21 @@ const PayrollView = () => {
 
         <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm text-slate-600 dark:text-slate-300">Approved Hours</span>
+            <span className="text-sm text-slate-600 dark:text-slate-300">Total Hours Worked</span>
             <Clock className="h-5 w-5 text-green-600 dark:text-green-400" />
           </div>
-          <p className="text-3xl font-bold text-green-600 dark:text-green-400">{totalApprovedHours.toFixed(1)}h</p>
+          <p className="text-3xl font-bold text-green-600 dark:text-green-400">{formatTimeCompact(totalHours)}</p>
         </div>
 
         <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm text-slate-600 dark:text-slate-300">Pending Hours</span>
-            <Clock className="h-5 w-5 text-orange-600 dark:text-orange-400" />
+            <span className="text-sm text-slate-600 dark:text-slate-300">Total Required Hours</span>
+            <Clock className="h-5 w-5 text-blue-600 dark:text-blue-400" />
           </div>
-          <p className="text-3xl font-bold text-orange-600 dark:text-orange-400">{totalPendingHours.toFixed(1)}h</p>
+          <p className="text-3xl font-bold text-blue-600 dark:text-blue-400">{formatTimeCompact(totalRequiredHours)}</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            For {payrollData.length} employees
+          </p>
         </div>
 
         <div className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
@@ -247,8 +228,7 @@ const PayrollView = () => {
             <tr>
               <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Employee</th>
               <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Hourly Rate</th>
-              <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Approved Hours</th>
-              <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Pending Hours</th>
+              <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Total Hours</th>
               <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Computed Salary</th>
               <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Actions</th>
             </tr>
@@ -280,8 +260,16 @@ const PayrollView = () => {
                     </div>
                   </div>
                 </td>
-                <td className="p-4 text-green-600 dark:text-green-400 font-medium">{user.approved_hours}h</td>
-                <td className="p-4 text-orange-600 dark:text-orange-400 font-medium">{user.pending_hours}h</td>
+                <td className="p-4">
+                  <div>
+                    <div className="font-medium text-green-600 dark:text-green-400">
+                      {formatTimeCompact(user.total_hours || 0)}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      Required: {formatTimeCompact(user.required_hours || 0)}
+                    </div>
+                  </div>
+                </td>
                 <td className="p-4 text-lg font-bold text-slate-900 dark:text-slate-100">₹{user.computed_salary.toFixed(2)}</td>
                 <td className="p-4">
                   <div className="flex gap-2">
@@ -330,13 +318,13 @@ const PayrollView = () => {
                 <div className="flex-1">
                   <div className="flex items-center gap-4 text-sm">
                     <span className="font-medium">
-                      {new Date(log.start_time).toLocaleDateString()} {new Date(log.start_time).toLocaleTimeString()}
+                      {new Date(log.start_time).toLocaleDateString()} {toISTTimeString(log.start_time)} IST
                     </span>
                     <span className="text-slate-500">→</span>
                     <span>
-                      {log.end_time ? new Date(log.end_time).toLocaleTimeString() : 'Running'}
+                      {log.end_time ? `${toISTTimeString(log.end_time)} IST` : 'Running'}
                     </span>
-                    <span className="font-bold text-blue-900">{log.duration.toFixed(2)}h</span>
+                    <span className="font-bold text-blue-900">{formatTimeCompact(log.duration || 0)}</span>
                   </div>
                   {/* Show task and description for CEO context */}
                   <div className="mt-1">
@@ -363,38 +351,13 @@ const PayrollView = () => {
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  {log.approval_status === 'pending' && (
-                    <>
-                      <Button
-                        size="sm"
-                        onClick={() => handleApproveTimer(log.id)}
-                        className="bg-green-600 hover:bg-green-700"
-                        data-testid={`approve-${log.id}`}
-                      >
-                        <CheckCircle className="h-4 w-4 mr-1" />
-                        Approve
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        onClick={() => handleRejectTimer(log.id)}
-                        data-testid={`reject-${log.id}`}
-                      >
-                        <XCircle className="h-4 w-4 mr-1" />
-                        Reject
-                      </Button>
-                    </>
-                  )}
-                  {log.approval_status === 'approved' && (
-                    <span className="px-2 py-1 bg-green-100 text-green-800 rounded text-xs font-medium">
-                      Approved
-                    </span>
-                  )}
-                  {log.approval_status === 'rejected' && (
-                    <span className="px-2 py-1 bg-red-100 text-red-800 rounded text-xs font-medium">
-                      Rejected
-                    </span>
-                  )}
+                  <span className={`px-2 py-1 rounded text-xs font-medium ${
+                    log.status === 'running' 
+                      ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300'
+                      : 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'
+                  }`}>
+                    {log.status === 'running' ? 'Running' : 'Completed'}
+                  </span>
                 </div>
               </div>
             ))}

@@ -358,16 +358,21 @@ const BugsView = () => {
                 <div className="flex-1">
                   <h3 className="font-bold text-slate-900 dark:text-slate-100 mb-1">{bug.title}</h3>
                   <p className="text-sm text-slate-600 dark:text-slate-300 mb-2">{bug.description}</p>
-                  <div className="flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
-                    <span>Reported by: {bug.reporter_name}</span>
-                    <span>•</span>
-                    <span>{new Date(bug.created_at).toLocaleDateString()}</span>
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="flex items-center gap-1">
+                      <span className="font-medium text-slate-600 dark:text-slate-400">Reported by:</span>
+                      <span className="text-slate-700 dark:text-slate-300">{bug.reporter_name}</span>
+                    </span>
                     {bug.assigned_to_name && (
                       <>
                         <span>•</span>
-                        <span>Assigned to: {bug.assigned_to_name}</span>
+                        <span className="flex items-center gap-1 px-2 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 rounded font-medium">
+                          👤 Assigned to: {bug.assigned_to_name}
+                        </span>
                       </>
                     )}
+                    <span>•</span>
+                    <span>{new Date(bug.created_at).toLocaleDateString()}</span>
                     {bug.screenshots.length > 0 && (
                       <>
                         <span>•</span>
@@ -384,11 +389,6 @@ const BugsView = () => {
                 <span className={`px-3 py-1 rounded-full text-xs font-medium ${getStatusColor(bug.status)}`}>
                   {bug.status === 'resolved' ? 'Solved' : bug.status === 'open' ? 'Not Solved' : bug.status.replace('_', ' ')}
                 </span>
-                {bug.assigned_to_name && (
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
-                    Assigned to: {bug.assigned_to_name}
-                  </span>
-                )}
                 {/* ONLY assigned user can mark as solved/not solved */}
                 {/* CEO and Manager can see the bug but cannot change status */}
                 {bug.assigned_to === user?.id && (

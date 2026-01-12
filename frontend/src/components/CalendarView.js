@@ -182,7 +182,7 @@ const CalendarView = () => {
           )}
         </div>
         
-        {user?.role === 'ceo' && (
+        {(user?.role === 'ceo' || user?.role === 'manager') && (
           <Dialog open={showEventDialog} onOpenChange={(open) => {
             setShowEventDialog(open);
             if (!open) {
@@ -313,7 +313,7 @@ const CalendarView = () => {
                     <div className="text-xs font-medium truncate" title={event.title}>
                       {event.title}
                     </div>
-                    {user?.role === 'ceo' && (
+                    {(user?.role === 'ceo' || user?.role === 'manager') && (
                       <div className="flex gap-1 mt-1">
                         <button
                           onClick={() => handleEditEvent(event)}

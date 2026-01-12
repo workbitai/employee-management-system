@@ -52,25 +52,38 @@ export const WebSocketProvider = ({ children }) => {
 
     websocket.onmessage = (event) => {
       const data = JSON.parse(event.data);
-      console.log('WebSocket message received:', data);
+      console.log('📩 WebSocket message received:', data);
+      console.log('📊 Message type:', data.type);
+      console.log('📦 Message data:', data);
       
       if (data.type === 'dm_message') {
         // Direct message - add to messages array
+        console.log('💬 DM message detected, adding to messages');
         setMessages((prev) => [...prev, { ...data, type: 'dm_message' }]);
       } else if (data.type === 'stream_message') {
         // Stream/group message - add to messages array
+        console.log('👥 Stream message detected, adding to messages');
         setMessages((prev) => [...prev, { ...data, type: 'stream_message' }]);
       } else if (data.type === 'new_message') {
         // Legacy format - keep for backward compatibility
+        console.log('📨 Legacy message format detected');
         setMessages((prev) => [...prev, data.message]);
       } else if (data.type === 'notification') {
         // Handle notification message format: {type: "notification", data: {notification object}}
+        console.log('🔔 NOTIFICATION detected:', data.data);
         setMessages((prev) => [...prev, { type: 'notification', notification: data.data }]);
       } else if (data.type === 'presence_update') {
+        console.log('👤 Presence update:', data.user_id, data.status);
         setPresenceMap((prev) => ({
           ...prev,
           [data.user_id]: data.status
         }));
+      } else if (data.type === 'typing') {
+        // Typing indicator - pass through to components
+        console.log('⌨️ Typing indicator:', data.user_id);
+        setMessages((prev) => [...prev, { type: 'typing', ...data }]);
+      } else {
+        console.log('⚠️ Unknown message type:', data.type);
       }
     };
 
