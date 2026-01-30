@@ -632,6 +632,8 @@ class User(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     email: EmailStr
     name: str
+    nickname: Optional[str] = None
+    profile_photo: Optional[str] = None
     role: str
     department: Optional[str] = None
     salary: Optional[float] = None
@@ -1094,6 +1096,73 @@ async def login(credentials: UserLogin):
 @api_router.get("/auth/me", response_model=User)
 async def get_me(current_user: User = Depends(get_current_user)):
     return current_user
+
+@api_router.put("/users/me", response_model=User)
+async def update_my_profile(updates: dict, current_user: User = Depends(get_current_user)):
+    allowed_fields = {"nickname"}
+    safe_updates = {k: v for k, v in (updates or {}).items() if k in allowed_fields}
+
+    if "nickname" in safe_updates and safe_updates["nickname"] is not None:
+        safe_updates["nickname"] = str(safe_updates["nickname"]).strip()
+        if safe_updates["nickname"] == "":
+            safe_updates["nickname"] = None
+
+    if safe_updates:
+        await db.users.update_one({"id": current_user.id}, {"$set": safe_updates})
+
+    user_doc = await db.users.find_one({"id": current_user.id}, {"_id": 0, "password": 0})
+    if isinstance(user_doc.get('created_at'), str):
+        user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
+    return User(**user_doc)
+
+@api_router.post("/users/me/profile-photo", response_model=User)
+async def upload_my_profile_photo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user)
+):
+    if not file:
+        raise HTTPException(status_code=400, detail="No file uploaded")
+
+    content_type = file.content_type or ""
+    if not content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Only image files are allowed")
+
+    original_filename = file.filename or "photo"
+    file_ext = original_filename.split('.')[-1].lower() if '.' in original_filename else ''
+    if not file_ext:
+        if content_type == "image/png":
+            file_ext = "png"
+        elif content_type == "image/jpeg":
+            file_ext = "jpg"
+        elif content_type == "image/webp":
+            file_ext = "webp"
+        else:
+            file_ext = "img"
+
+    upload_dir = Path(__file__).parent / "uploads" / "profile_photos"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    filename = f"{uuid.uuid4()}.{file_ext}"
+    file_path = upload_dir / filename
+
+    async with aiofiles.open(str(file_path), 'wb') as f:
+        content = await file.read()
+        await f.write(content)
+
+    await db.users.update_one({"id": current_user.id}, {"$set": {"profile_photo": filename}})
+
+    user_doc = await db.users.find_one({"id": current_user.id}, {"_id": 0, "password": 0})
+    if isinstance(user_doc.get('created_at'), str):
+        user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
+    return User(**user_doc)
+
+@api_router.get("/users/profile-photo/{filename}")
+async def get_profile_photo(filename: str):
+    from fastapi.responses import FileResponse
+    file_path = Path(__file__).parent / "uploads" / "profile_photos" / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(file_path))
 
 # ============== USER MANAGEMENT (CEO ONLY) ==============
 
