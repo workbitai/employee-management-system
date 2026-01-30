@@ -31,6 +31,51 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _parse_dt(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except Exception:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    return None
+
+
+def _ist_date_str(now_utc: Optional[datetime] = None) -> str:
+    ist = pytz.timezone('Asia/Kolkata')
+    base = now_utc or datetime.now(timezone.utc)
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+    return base.astimezone(ist).date().isoformat()
+
+
+def _calculate_attendance_total_hours(attendance_doc: dict, now_utc: Optional[datetime] = None) -> float:
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    sessions = attendance_doc.get('sessions', []) or []
+    total_hours = 0.0
+
+    for sess in sessions:
+        start = _parse_dt(sess.get('check_in'))
+        end = _parse_dt(sess.get('check_out'))
+        if not start:
+            continue
+        if end:
+            total_hours += (end - start).total_seconds() / 3600
+        else:
+            total_hours += (now - start).total_seconds() / 3600
+
+    return max(0.0, float(total_hours))
+
 # MongoDB connection with connection timeout
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 # Add connection timeout and retry parameters
@@ -2533,44 +2578,38 @@ async def get_daily_reports(user_id: Optional[str] = None, current_user: User = 
 
 @api_router.post("/attendance/checkin", response_model=Attendance)
 async def check_in(current_user: User = Depends(get_current_user)):
-    today = datetime.now(timezone.utc).date()
-    today_str = today.isoformat()  # YYYY-MM-DD format
     now = datetime.now(timezone.utc)
+    today_str = _ist_date_str(now)  # YYYY-MM-DD format (IST)
     
     # Check if a record exists for today
     existing = await db.attendance.find_one({"user_id": current_user.id, "date": today_str}, {"_id": 0})
     
     if existing:
-        # If checked out (check_out is set), allow re-check in
-        if existing.get('check_out'):
-            # Initialize sessions if not present (migration)
-            sessions = existing.get('sessions', [])
-            if not sessions and existing.get('check_in'):
-                sessions.append({
-                    "check_in": existing['check_in'],
-                    "check_out": existing['check_out']
-                })
-            
-            # Create new session
-            new_session = {"check_in": now.isoformat(), "check_out": None}
-            sessions.append(new_session)
-            
-            # Update record: clear check_out to indicate active status
-            await db.attendance.update_one(
-                {"id": existing['id']},
-                {"$set": {
-                    "check_out": None,
-                    "sessions": sessions
-                }}
-            )
-            
-            # Return updated object
-            existing['check_out'] = None
-            existing['sessions'] = sessions
-            return existing
-        else:
-            # Already checked in (check_out is None)
-            raise HTTPException(status_code=400, detail="Already checked in today")
+        sessions = existing.get('sessions', []) or []
+        if not sessions and existing.get('check_in'):
+            sessions = [{"check_in": existing.get('check_in'), "check_out": existing.get('check_out')}]
+
+        if sessions and sessions[-1].get('check_in') and not sessions[-1].get('check_out'):
+            raise HTTPException(status_code=400, detail="Already checked in")
+
+        sessions.append({"check_in": now.isoformat(), "check_out": None})
+        total_hours = _calculate_attendance_total_hours({**existing, "sessions": sessions}, now)
+
+        await db.attendance.update_one(
+            {"id": existing['id']},
+            {"$set": {
+                "check_out": None,
+                "sessions": sessions,
+                "total_hours": total_hours
+            }}
+        )
+
+        existing['check_out'] = None
+        existing['sessions'] = sessions
+        existing['total_hours'] = total_hours
+        if not existing.get('check_in') and sessions:
+            existing['check_in'] = sessions[0].get('check_in')
+        return existing
     
     # New attendance record
     attendance = Attendance(
@@ -2583,51 +2622,33 @@ async def check_in(current_user: User = Depends(get_current_user)):
     # Store date as date string (YYYY-MM-DD) for consistent querying
     doc['date'] = today_str
     doc['check_in'] = doc['check_in'].isoformat()
+    doc['total_hours'] = 0.0
     await db.attendance.insert_one(doc)
     return attendance
 
 @api_router.put("/attendance/checkout")
 async def check_out(current_user: User = Depends(get_current_user)):
-    today = datetime.now(timezone.utc).date()
     now = datetime.now(timezone.utc)
-    attendance = await db.attendance.find_one({"user_id": current_user.id, "date": today.isoformat()}, {"_id": 0})
+    today_str = _ist_date_str(now)
+    existing = await db.attendance.find_one({"user_id": current_user.id, "date": today_str}, {"_id": 0})
     
-    if not attendance:
+    if not existing:
         raise HTTPException(status_code=400, detail="No check-in found for today")
     
-    if attendance.get('check_out'):
-        raise HTTPException(status_code=400, detail="Already checked out")
-    
-    # Update latest session
-    sessions = attendance.get('sessions', [])
-    if not sessions and attendance.get('check_in'):
-        # backward compatibility fallback
-        sessions = [{"check_in": attendance['check_in'], "check_out": None}]
-    
-    # Update last session
-    if sessions:
-        sessions[-1]['check_out'] = now.isoformat()
-    
-    # Calculate total hours from all sessions
-    total_hours = 0.0
-    for sess in sessions:
-        if sess.get('check_in') and sess.get('check_out'):
-            try:
-                start = datetime.fromisoformat(sess['check_in']) if isinstance(sess['check_in'], str) else sess['check_in']
-                end = datetime.fromisoformat(sess['check_out']) if isinstance(sess['check_out'], str) else sess['check_out']
-                # Ensure start and end are timezone-aware (UTC) before subtraction
-                if start.tzinfo is None: start = start.replace(tzinfo=timezone.utc)
-                if end.tzinfo is None: end = end.replace(tzinfo=timezone.utc)
-                
-                duration = (end - start).total_seconds() / 3600
-                total_hours += duration
-            except Exception as e:
-                logger.error(f"Error calculating session duration: {e}")
-                
+    sessions = existing.get('sessions', []) or []
+    if not sessions and existing.get('check_in'):
+        sessions = [{"check_in": existing.get('check_in'), "check_out": existing.get('check_out')}]
+
+    if not sessions or not sessions[-1].get('check_in') or sessions[-1].get('check_out'):
+        raise HTTPException(status_code=400, detail="No active check-in")
+
+    sessions[-1]['check_out'] = now.isoformat()
+    total_hours = _calculate_attendance_total_hours({**existing, "sessions": sessions}, now)
+
     await db.attendance.update_one(
-        {"id": attendance['id']},
+        {"id": existing['id']},
         {"$set": {
-            "check_out": now.isoformat(), 
+            "check_out": now.isoformat(),
             "total_hours": total_hours,
             "sessions": sessions
         }}
@@ -2738,6 +2759,12 @@ async def get_attendance(
                     att['check_out'] = datetime.fromisoformat(att['check_out'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
                 except:
                     att['check_out'] = None
+
+            if att.get('status') != 'absent':
+                if att.get('sessions') is None:
+                    att['sessions'] = []
+                now_utc = datetime.now(timezone.utc)
+                att['total_hours'] = _calculate_attendance_total_hours(att, now_utc)
             
             # Ensure status is set
             if not att.get('status'):
