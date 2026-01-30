@@ -76,6 +76,15 @@ def _calculate_attendance_total_hours(attendance_doc: dict, now_utc: Optional[da
 
     return max(0.0, float(total_hours))
 
+
+def _days_in_month(year: int, month: int) -> int:
+    if month == 12:
+        next_month = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        next_month = datetime(year, month + 1, 1, tzinfo=timezone.utc)
+    this_month = datetime(year, month, 1, tzinfo=timezone.utc)
+    return (next_month - this_month).days
+
 # MongoDB connection with connection timeout
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 # Add connection timeout and retry parameters
@@ -2777,6 +2786,110 @@ async def get_attendance(
     except Exception as e:
         logger.error(f"Error fetching attendance: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to fetch attendance: {str(e)}")
+
+
+@api_router.get("/attendance/ceo/summary")
+async def get_ceo_attendance_monthly_summary(
+    user_id: str,
+    month: str,  # YYYY-MM
+    current_user: User = Depends(get_current_user)
+):
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    try:
+        parts = month.split('-')
+        if len(parts) != 2:
+            raise ValueError("Invalid month format")
+        year = int(parts[0])
+        month_num = int(parts[1])
+        if month_num < 1 or month_num > 12:
+            raise ValueError("Invalid month")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid month. Expected YYYY-MM")
+
+    docs = await db.attendance.find(
+        {"user_id": user_id, "date": {"$regex": f"^{month}"}},
+        {"_id": 0}
+    ).to_list(1000)
+    docs_by_date = {d.get('date'): d for d in docs if d.get('date')}
+
+    now_utc = datetime.now(timezone.utc)
+    today_ist = _ist_date_str(now_utc)
+    dim = _days_in_month(year, month_num)
+
+    days_out: List[Dict[str, Any]] = []
+    month_total_hours = 0.0
+
+    for day in range(1, dim + 1):
+        date_str = f"{year}-{month_num:02d}-{day:02d}"
+        doc = docs_by_date.get(date_str)
+
+        if not doc:
+            days_out.append({
+                "date": date_str,
+                "status": "absent",
+                "sessions": [],
+                "total_hours": 0.0,
+                "check_in": None,
+                "check_out": None
+            })
+            continue
+
+        sessions = doc.get('sessions', []) or []
+        if not sessions and doc.get('check_in'):
+            sessions = [{"check_in": doc.get('check_in'), "check_out": doc.get('check_out')}]
+
+        safe_sessions: List[Dict[str, Any]] = []
+        total_hours = 0.0
+        for sess in sessions:
+            start = _parse_dt(sess.get('check_in'))
+            end = _parse_dt(sess.get('check_out'))
+            if start and start.tzinfo is None:
+                start = start.replace(tzinfo=timezone.utc)
+            if end and end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+
+            if start and end:
+                total_hours += (end - start).total_seconds() / 3600
+            elif start and (date_str == today_ist):
+                total_hours += (now_utc - start).total_seconds() / 3600
+
+            safe_sessions.append({
+                "check_in": sess.get('check_in'),
+                "check_out": sess.get('check_out')
+            })
+
+        total_hours = max(0.0, float(total_hours))
+        month_total_hours += total_hours
+
+        check_in_val = doc.get('check_in')
+        check_out_val = doc.get('check_out')
+        if not check_in_val and safe_sessions:
+            check_in_val = safe_sessions[0].get('check_in')
+        if not check_out_val and safe_sessions:
+            last = safe_sessions[-1]
+            check_out_val = last.get('check_out')
+
+        days_out.append({
+            "date": date_str,
+            "status": doc.get('status') or ("present" if safe_sessions else "absent"),
+            "sessions": safe_sessions,
+            "total_hours": total_hours,
+            "check_in": check_in_val,
+            "check_out": check_out_val
+        })
+
+    user_doc = await db.users.find_one({"id": user_id}, {"_id": 0, "id": 1, "name": 1, "email": 1, "role": 1})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    return {
+        "user": user_doc,
+        "month": month,
+        "month_total_hours": round(month_total_hours, 6),
+        "days": days_out
+    }
 
 # ============== USER ACTIVITY DASHBOARD (CEO) ==============
 
