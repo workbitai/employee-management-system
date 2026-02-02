@@ -79,7 +79,11 @@ const NotificationBell = () => {
         break;
       case 'dm':
         if (notification.sender_id) {
-          navigate(`/dm?user=${notification.sender_id}`);
+          if (referenceId) {
+            navigate(`/dm?user=${notification.sender_id}&msg=${referenceId}`);
+          } else {
+            navigate(`/dm?user=${notification.sender_id}`);
+          }
         } else {
           navigate('/dm');
         }

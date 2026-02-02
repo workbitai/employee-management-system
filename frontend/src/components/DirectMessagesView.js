@@ -46,6 +46,8 @@ const DirectMessagesView = () => {
   const [unreadCounts, setUnreadCounts] = useState({}); // Track unread count per user
   const [showEmojiPicker, setShowEmojiPicker] = useState(false); // Emoji picker state
   const [reactingToMessage, setReactingToMessage] = useState(null); // Message being reacted to
+  const [pendingScrollMessageId, setPendingScrollMessageId] = useState(null);
+  const [isAtBottom, setIsAtBottom] = useState(true);
   
   // Group management state
   const [showCreateGroup, setShowCreateGroup] = useState(false);
@@ -61,11 +63,18 @@ const DirectMessagesView = () => {
   const fileInputRef = useRef(null);
   const messagesEndRef = useRef(null);
   const messagesContainerRef = useRef(null);
+  const scrollViewportRef = useRef(null);
   const dropZoneRef = useRef(null);
   const emojiPickerRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const [typingUsers, setTypingUsers] = useState({}); // { stream_id: [user_ids] } or { user_id: true } for DM
   const [userLastSeen, setUserLastSeen] = useState({}); // { user_id: timestamp }
+
+  const getProfilePhotoUrl = (filename) => {
+    if (!filename) return null;
+    const base = api.defaults.baseURL;
+    return `${base}/api/users/profile-photo/${filename}`;
+  };
 
   // Function to detect and linkify URLs in text
   const linkifyText = (text) => {
@@ -202,6 +211,7 @@ const DirectMessagesView = () => {
   // Handle URL parameter for notification navigation
   useEffect(() => {
     const userId = searchParams.get('user');
+    const msgId = searchParams.get('msg');
     
     if (userId && allUsers.length > 0) {
       const userToSelect = allUsers.find(u => u.id === userId);
@@ -210,11 +220,46 @@ const DirectMessagesView = () => {
           user_id: userToSelect.id,
           user_name: userToSelect.name
         });
+        if (msgId) {
+          setPendingScrollMessageId(msgId);
+        }
         // Clear the URL parameter after setting
         setSearchParams({});
       }
     }
   }, [allUsers, searchParams, setSearchParams]);
+
+  const getScrollViewport = () => {
+    if (scrollViewportRef.current) return scrollViewportRef.current;
+    const root = messagesContainerRef.current;
+    if (!root) return null;
+    const viewport = root.querySelector('[data-radix-scroll-area-viewport]');
+    if (viewport) {
+      scrollViewportRef.current = viewport;
+      return viewport;
+    }
+    return null;
+  };
+
+  const scrollToBottom = (behavior = 'auto') => {
+    const viewport = getScrollViewport();
+    if (!viewport) return;
+    if (behavior === 'smooth') {
+      viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
+    } else {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+  };
+
+  const scrollToMessage = (messageId) => {
+    const viewport = getScrollViewport();
+    if (!viewport) return false;
+    const el = document.getElementById(`msg-${messageId}`);
+    if (!el) return false;
+    const top = el.offsetTop;
+    viewport.scrollTo({ top: Math.max(0, top - 16), behavior: 'smooth' });
+    return true;
+  };
 
   useEffect(() => {
     if (selectedUser) {
@@ -247,6 +292,21 @@ const DirectMessagesView = () => {
       });
     }
   }, [selectedUser]);
+
+  useEffect(() => {
+    if (!messagesContainerRef.current) return;
+    const viewport = getScrollViewport();
+    if (!viewport) return;
+
+    const onScroll = () => {
+      const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      setIsAtBottom(distanceFromBottom < 120);
+    };
+
+    viewport.addEventListener('scroll', onScroll);
+    onScroll();
+    return () => viewport.removeEventListener('scroll', onScroll);
+  }, [selectedUser, selectedGroup, selectedTopic, messagesContainerRef.current]);
 
   // Listen for WebSocket messages in real-time
   useEffect(() => {
@@ -465,28 +525,25 @@ const DirectMessagesView = () => {
 
   // Auto-scroll to bottom when messages change or chat opens
   useEffect(() => {
-    // Use setTimeout to ensure DOM is updated
-    const scrollToBottom = () => {
-      if (messagesEndRef.current) {
-        messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const timeout = setTimeout(() => {
+      if (pendingScrollMessageId) {
+        const ok = scrollToMessage(pendingScrollMessageId);
+        if (ok) {
+          setPendingScrollMessageId(null);
+          return;
+        }
       }
-    };
-    
-    // Small delay to ensure messages are rendered
-    const timeout = setTimeout(scrollToBottom, 100);
+      if (isAtBottom) {
+        scrollToBottom('auto');
+      }
+    }, 80);
     return () => clearTimeout(timeout);
-  }, [messages, selectedUser, selectedGroup]);
+  }, [messages, selectedUser, selectedGroup, pendingScrollMessageId, isAtBottom]);
 
   // Scroll to bottom immediately when chat opens
   useEffect(() => {
     if (selectedUser || selectedGroup) {
-      const scrollToBottom = () => {
-        if (messagesEndRef.current) {
-          messagesEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
-        }
-      };
-      // Delay to ensure messages are loaded
-      setTimeout(scrollToBottom, 300);
+      setTimeout(() => scrollToBottom('auto'), 250);
     }
   }, [selectedUser, selectedGroup]);
 
@@ -1118,23 +1175,33 @@ const DirectMessagesView = () => {
               if (!u) return null;
               
               const unreadCount = conv.unread_count || unreadCounts[u.id] || 0;
+              const lastFromMe = conv.last_message_sender === 'You';
+              const userDisplayName = u.nickname?.trim() ? u.nickname : u.name;
               
               return (
                 <button
                   key={u.id}
-                  onClick={() => setSelectedUser({ user_id: u.id, user_name: u.name })}
+                  onClick={() => setSelectedUser({ user_id: u.id, user_name: userDisplayName })}
                   className={`w-full p-3 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors relative mb-1 ${
                     selectedUser?.user_id === u.id ? 'bg-blue-100 dark:bg-blue-900/30' : ''
                   } ${unreadCount > 0 ? 'bg-green-50 dark:bg-green-900/10' : ''}`}
                 >
                   <div className="flex items-start gap-3">
-                    <div className="w-12 h-12 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold flex-shrink-0">
-                      {u.name.charAt(0).toUpperCase()}
+                    <div className="w-12 h-12 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold flex-shrink-0 overflow-hidden">
+                      {u.profile_photo ? (
+                        <img
+                          src={getProfilePhotoUrl(u.profile_photo)}
+                          alt={userDisplayName || 'User'}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        userDisplayName.charAt(0).toUpperCase()
+                      )}
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-start justify-between mb-1">
                         <div className={`font-medium truncate ${unreadCount > 0 ? 'font-bold text-slate-900 dark:text-slate-100' : 'text-slate-900 dark:text-slate-100'}`}>
-                          {u.name}
+                          {userDisplayName}
                         </div>
                         <div className="flex flex-col items-end ml-2 flex-shrink-0">
                           {conv.last_message_time && (
@@ -1152,7 +1219,7 @@ const DirectMessagesView = () => {
                       {/* Last message preview */}
                       {conv.last_message_text && (
                         <div className={`text-xs truncate ${unreadCount > 0 ? 'text-slate-700 dark:text-slate-300 font-medium' : 'text-slate-500 dark:text-slate-400'}`}>
-                          {unreadCount > 0 && conv.last_message_sender && conv.last_message_sender !== user.name ? (
+                          {unreadCount > 0 && !lastFromMe ? (
                             <>
                               <span className="inline-flex items-center gap-1 text-green-600 dark:text-green-400 font-bold">
                                 +{unreadCount} new msg
@@ -1163,7 +1230,7 @@ const DirectMessagesView = () => {
                             </>
                           ) : (
                             <>
-                              {conv.last_message_sender && conv.last_message_sender !== user.name && (
+                              {conv.last_message_sender && !lastFromMe && (
                                 <span className="font-semibold">~{conv.last_message_sender}: </span>
                               )}
                               {conv.last_message_text}
@@ -1183,25 +1250,39 @@ const DirectMessagesView = () => {
             })}
             
             {/* Then show users without conversations */}
-            {allUsers.filter(u => !conversations.find(c => c.user_id === u.id)).map((u) => (
-              <button
-                key={u.id}
-                onClick={() => setSelectedUser({ user_id: u.id, user_name: u.name })}
-                className={`w-full p-3 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors mb-1 ${
-                  selectedUser?.user_id === u.id ? 'bg-blue-100 dark:bg-blue-900/30' : ''
-                }`}
-              >
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold flex-shrink-0">
-                    {u.name.charAt(0).toUpperCase()}
+            {allUsers.filter(u => !conversations.find(c => c.user_id === u.id)).map((u) => {
+              const userDisplayName = u.nickname?.trim() ? u.nickname : u.name;
+              return (
+                <button
+                  key={u.id}
+                  onClick={() => setSelectedUser({ user_id: u.id, user_name: userDisplayName })}
+                  className={`w-full p-3 rounded-lg text-left hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors mb-1 ${
+                    selectedUser?.user_id === u.id ? 'bg-blue-100 dark:bg-blue-900/30' : ''
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold flex-shrink-0 overflow-hidden">
+                      {u.profile_photo ? (
+                        <img
+                          src={getProfilePhotoUrl(u.profile_photo)}
+                          alt={userDisplayName || 'User'}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        userDisplayName.charAt(0).toUpperCase()
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium text-slate-900 dark:text-slate-100 truncate">{userDisplayName}</div>
+                      {u.nickname?.trim() && (
+                        <div className="text-xs text-slate-500 dark:text-slate-400 truncate">{u.name}</div>
+                      )}
+                      <div className="text-xs text-slate-500 dark:text-slate-400 capitalize">{u.role.replace('_', ' ')}</div>
+                    </div>
                   </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="font-medium text-slate-900 dark:text-slate-100">{u.name}</div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 capitalize">{u.role.replace('_', ' ')}</div>
-                  </div>
-                </div>
-              </button>
-            ))}
+                </button>
+              );
+            })}
               </>
             ) : (
               <>
@@ -1347,7 +1428,7 @@ const DirectMessagesView = () => {
                       </div>
                     )}
                     
-                    <div key={msg.id} className={`flex ${isMe ? 'justify-end' : 'justify-start'} ${isGroupMessage ? 'gap-3' : ''} group`}>
+                    <div id={`msg-${msg.id}`} key={msg.id} className={`flex ${isMe ? 'justify-end' : 'justify-start'} ${isGroupMessage ? 'gap-3' : ''} group`}>
                     {isGroupMessage && !isMe && (
                       <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold flex-shrink-0">
                         {msg.sender_name?.charAt(0).toUpperCase() || 'U'}
@@ -1574,6 +1655,21 @@ const DirectMessagesView = () => {
               <div ref={messagesEndRef} />
             </div>
           </ScrollArea>
+
+          {!isAtBottom && (
+            <div className="absolute bottom-24 right-6 z-40">
+              <button
+                onClick={() => {
+                  scrollToBottom('smooth');
+                  setIsAtBottom(true);
+                }}
+                className="px-4 py-2 rounded-full bg-blue-900 text-white shadow-lg hover:bg-blue-800 transition-colors"
+                data-testid="new-messages-button"
+              >
+                New messages
+              </button>
+            </div>
+          )}
 
           <div className="p-4 border-t border-slate-200 dark:border-slate-700">
             <form onSubmit={handleSendMessage} className="space-y-2">

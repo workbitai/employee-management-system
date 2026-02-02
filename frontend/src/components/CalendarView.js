@@ -285,10 +285,10 @@ const CalendarView = () => {
         </div>
 
         {/* Calendar Days */}
-        <div className="grid grid-cols-7 gap-2">
+        <div className="grid grid-cols-7 auto-rows-fr gap-2 h-[calc(100vh-360px)] min-h-[420px]">
           {days.map((day, index) => {
             if (day === null) {
-              return <div key={`empty-${index}`} className="aspect-square" />;
+              return <div key={`empty-${index}`} className="h-full min-h-[70px]" />;
             }
 
             const event = getEventForDate(day);
@@ -297,7 +297,7 @@ const CalendarView = () => {
             return (
               <div
                 key={day}
-                className={`aspect-square border-2 rounded-lg p-2 ${
+                className={`h-full min-h-[70px] border-2 rounded-lg p-2 ${
                   isWeekendDay
                     ? 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600'
                     : event

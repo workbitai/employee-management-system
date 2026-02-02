@@ -31,6 +31,12 @@ const UserManagement = () => {
     team_lead_id: '',
   });
 
+  const getProfilePhotoUrl = (filename) => {
+    if (!filename) return null;
+    const base = api.defaults.baseURL;
+    return `${base}/api/users/profile-photo/${filename}`;
+  };
+
   useEffect(() => {
     fetchUsers();
   }, []);
@@ -284,10 +290,23 @@ const UserManagement = () => {
                 <tr key={user.id} className="border-b border-slate-100 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/30" data-testid={`user-row-${user.id}`}>
                   <td className="p-4">
                     <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold">
-                        {user.name.charAt(0).toUpperCase()}
+                      <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-900 dark:text-blue-300 font-bold overflow-hidden">
+                        {user.profile_photo ? (
+                          <img
+                            src={getProfilePhotoUrl(user.profile_photo)}
+                            alt={(user.nickname || user.name) || 'User'}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          user.name.charAt(0).toUpperCase()
+                        )}
                       </div>
-                      <span className="font-medium text-slate-900 dark:text-slate-100">{user.name}</span>
+                      <div className="min-w-0">
+                        <span className="font-medium text-slate-900 dark:text-slate-100 block truncate">{user.nickname?.trim() ? user.nickname : user.name}</span>
+                        {user.nickname?.trim() && (
+                          <span className="text-xs text-slate-500 dark:text-slate-400 block truncate">{user.name}</span>
+                        )}
+                      </div>
                     </div>
                   </td>
                   <td className="p-4 text-slate-600 dark:text-slate-300">{user.email}</td>

@@ -21,7 +21,6 @@ const ModuleDashboard = () => {
 
   useEffect(() => {
     fetchMyModules();
-    // Auto-refresh modules every 10 seconds to show updated hours
     const interval = setInterval(() => {
       fetchMyModules();
     }, 10000);
@@ -47,18 +46,18 @@ const ModuleDashboard = () => {
 
   const handleSubmitRequest = async (e) => {
     e.preventDefault();
-    
+
     if (!requestForm.requested_hours || parseFloat(requestForm.requested_hours) <= 0) {
       toast.error('Please enter valid hours');
       return;
     }
-    
+
     try {
       const response = await api.post(`/api/modules/${selectedModule.id}/request-hours`, {
         requested_hours: parseFloat(requestForm.requested_hours),
         reason: requestForm.reason
       });
-      
+
       if (response.data && response.status === 200) {
         toast.success('Estimation request submitted successfully');
         setShowRequestDialog(false);
@@ -68,16 +67,12 @@ const ModuleDashboard = () => {
       }
     } catch (error) {
       console.error('Request hours error:', error);
-      // Check if it's a network error or actual API error
       if (error.response) {
-        // Server responded with error status
         const errorMessage = error.response?.data?.detail || 'Failed to submit request';
         toast.error(errorMessage);
       } else if (error.request) {
-        // Request made but no response received
         toast.error('Network error. Please check your connection.');
       } else {
-        // Something else happened
         toast.error('Failed to submit request. Please try again.');
       }
     }
@@ -89,19 +84,18 @@ const ModuleDashboard = () => {
 
   const getStatusColor = (module) => {
     const remaining = module.remaining_hours;
-    if (remaining <= 0) return 'text-red-600';
-    if (remaining < module.allocated_hours * 0.2) return 'text-orange-600';
-    return 'text-green-600';
+    if (remaining <= 0) return 'text-destructive';
+    if (remaining < module.allocated_hours * 0.2) return 'text-orange-500';
+    return 'text-emerald-500';
   };
 
   const getStatusIcon = (module) => {
     const remaining = module.remaining_hours;
-    if (remaining <= 0) return <AlertCircle className="h-5 w-5 text-red-600" />;
-    if (module.consumed_hours === 0) return <Clock className="h-5 w-5 text-blue-600" />;
-    return <CheckCircle className="h-5 w-5 text-green-600" />;
+    if (remaining <= 0) return <AlertCircle className="h-5 w-5 text-destructive" />;
+    if (module.consumed_hours === 0) return <Clock className="h-5 w-5 text-primary" />;
+    return <CheckCircle className="h-5 w-5 text-emerald-500" />;
   };
 
-  // Group modules by project
   const groupedModules = modules.reduce((acc, module) => {
     if (!acc[module.project_name]) {
       acc[module.project_name] = [];
@@ -113,27 +107,29 @@ const ModuleDashboard = () => {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-900"></div>
+        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
       </div>
     );
   }
 
   return (
     <div className="space-y-6" data-testid="module-dashboard">
-      <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100" style={{ fontFamily: 'Space Grotesk' }}>
+      <h2 className="text-2xl font-display font-bold text-foreground">
         My Assigned Modules
       </h2>
 
       {Object.keys(groupedModules).length === 0 ? (
-        <div className="text-center py-12 bg-white dark:bg-slate-800 rounded-xl border-2 border-dashed border-slate-200 dark:border-slate-700">
-          <Package className="h-12 w-12 text-slate-400 dark:text-slate-500 mx-auto mb-3" />
-          <p className="text-slate-500 dark:text-slate-400">No modules assigned yet</p>
+        <div className="text-center py-12 bg-muted/20 rounded-xl border-2 border-dashed border-border">
+          <Package className="h-12 w-12 text-muted-foreground mx-auto mb-3" />
+          <p className="text-muted-foreground">No modules assigned yet</p>
         </div>
       ) : (
         Object.entries(groupedModules).map(([projectName, projectModules]) => (
-          <div key={projectName} className="bg-white dark:bg-slate-800 rounded-xl p-6 shadow-sm border border-slate-200 dark:border-slate-700">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100 mb-4 flex items-center gap-2">
-              <Package className="h-5 w-5 text-blue-900 dark:text-blue-400" />
+          <div key={projectName} className="glass-card rounded-2xl p-6">
+            <h3 className="text-lg font-bold text-foreground mb-4 flex items-center gap-2">
+              <div className="p-2 bg-primary/10 rounded-lg text-primary">
+                <Package className="h-5 w-5" />
+              </div>
               {projectName}
             </h3>
 
@@ -141,36 +137,41 @@ const ModuleDashboard = () => {
               {projectModules.map((module) => (
                 <div
                   key={module.id}
-                  className="p-4 bg-slate-50 dark:bg-slate-700/50 rounded-lg border border-slate-200 dark:border-slate-600"
+                  className="p-5 bg-card/60 backdrop-blur-sm rounded-xl border border-border/50 transition-all hover:border-primary/20 hover:shadow-md"
                   data-testid={`module-${module.id}`}
                 >
-                  <div className="flex items-start justify-between mb-3">
+                  <div className="flex items-start justify-between mb-4">
                     <div className="flex items-center gap-3">
-                      {getStatusIcon(module)}
+                      <div className="p-2 bg-background rounded-full border border-border">
+                        {getStatusIcon(module)}
+                      </div>
                       <div>
-                        <h4 className="font-bold text-slate-900 dark:text-slate-100">{module.name}</h4>
+                        <h4 className="font-bold text-foreground text-lg">{module.name}</h4>
                         {module.description && (
-                          <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">{module.description}</p>
+                          <p className="text-sm text-muted-foreground mt-1 max-w-2xl">{module.description}</p>
                         )}
                       </div>
                     </div>
-                    <span className={`text-2xl font-bold ${getStatusColor(module)}`}>
-                      {module.remaining_hours.toFixed(1)}h
-                    </span>
+                    <div className="text-right">
+                      <span className={`text-2xl font-display font-bold ${getStatusColor(module)}`}>
+                        {module.remaining_hours.toFixed(1)}h
+                      </span>
+                      <p className="text-xs text-muted-foreground">remaining</p>
+                    </div>
                   </div>
 
                   {/* Hours Breakdown */}
-                  <div className="grid grid-cols-3 gap-3 mb-3">
-                    <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-600">
-                      <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">Allocated</div>
-                      <div className="text-lg font-bold text-slate-900 dark:text-slate-100">{module.allocated_hours}h</div>
+                  <div className="grid grid-cols-3 gap-4 mb-4">
+                    <div className="text-center p-3 bg-background/50 rounded-lg border border-border/50">
+                      <div className="text-xs text-muted-foreground mb-1 uppercase tracking-wider font-medium">Allocated</div>
+                      <div className="text-lg font-bold text-foreground">{module.allocated_hours}h</div>
                     </div>
-                    <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-green-200 dark:border-green-700">
-                      <div className="text-xs text-green-600 dark:text-green-400 mb-1">Consumed</div>
-                      <div className="text-lg font-bold text-green-700 dark:text-green-400">{module.consumed_hours.toFixed(1)}h</div>
+                    <div className="text-center p-3 bg-emerald-500/5 rounded-lg border border-emerald-500/20">
+                      <div className="text-xs text-emerald-600 dark:text-emerald-400 mb-1 uppercase tracking-wider font-medium">Consumed</div>
+                      <div className="text-lg font-bold text-emerald-700 dark:text-emerald-400">{module.consumed_hours.toFixed(1)}h</div>
                     </div>
-                    <div className="text-center p-2 bg-white dark:bg-slate-800 rounded border border-blue-200 dark:border-blue-700">
-                      <div className="text-xs text-blue-600 dark:text-blue-400 mb-1">Remaining</div>
+                    <div className="text-center p-3 bg-blue-500/5 rounded-lg border border-blue-500/20">
+                      <div className="text-xs text-blue-600 dark:text-blue-400 mb-1 uppercase tracking-wider font-medium">Remaining</div>
                       <div className={`text-lg font-bold ${getStatusColor(module)}`}>
                         {module.remaining_hours.toFixed(1)}h
                       </div>
@@ -178,46 +179,46 @@ const ModuleDashboard = () => {
                   </div>
 
                   {/* Progress Bar */}
-                  <div>
-                    <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-2">
+                  <div className="space-y-2">
+                    <div className="flex justify-between text-xs font-semibold text-muted-foreground">
                       <span>Progress</span>
                       <span>{getProgressPercentage(module).toFixed(1)}%</span>
                     </div>
-                    <Progress value={getProgressPercentage(module)} className="h-2" />
+                    <Progress value={getProgressPercentage(module)} className="h-2.5 bg-secondary" indicatorClassName="bg-primary" />
                   </div>
 
-                  {/* Status Messages */}
+                  {/* Status Messages & Actions */}
                   {module.remaining_hours <= 0 && (
-                    <div className="mt-3 space-y-2">
-                      <div className="p-2 bg-red-50 border border-red-200 rounded text-sm text-red-700">
-                        ⚠️ Module completed - No remaining hours
+                    <div className="mt-4 flex items-center justify-between gap-4 p-3 bg-destructive/10 border border-destructive/20 rounded-lg">
+                      <div className="text-sm font-medium text-destructive">
+                        ⚠️ No remaining hours
                       </div>
                       <Button
                         onClick={() => handleRequestMoreHours(module)}
                         variant="outline"
                         size="sm"
-                        className="w-full border-blue-300 text-blue-600 hover:bg-blue-50"
+                        className="bg-background hover:bg-destructive/10 border-destructive/30 text-destructive hover:text-destructive"
                         data-testid={`request-hours-${module.id}`}
                       >
                         <PlusCircle className="h-4 w-4 mr-2" />
-                        Request More Hours
+                        Request More
                       </Button>
                     </div>
                   )}
                   {module.remaining_hours > 0 && module.remaining_hours < module.allocated_hours * 0.2 && (
-                    <div className="mt-3 space-y-2">
-                      <div className="p-2 bg-orange-50 border border-orange-200 rounded text-sm text-orange-700">
+                    <div className="mt-4 flex items-center justify-between gap-4 p-3 bg-orange-500/10 border border-orange-500/20 rounded-lg">
+                      <div className="text-sm font-medium text-orange-600 dark:text-orange-400">
                         ⏰ Less than 20% hours remaining
                       </div>
                       <Button
                         onClick={() => handleRequestMoreHours(module)}
                         variant="outline"
                         size="sm"
-                        className="w-full border-blue-300 text-blue-600 hover:bg-blue-50"
+                        className="bg-background hover:bg-orange-500/10 border-orange-500/30 text-orange-600 dark:text-orange-400"
                         data-testid={`request-hours-${module.id}`}
                       >
                         <PlusCircle className="h-4 w-4 mr-2" />
-                        Request More Hours
+                        Request More
                       </Button>
                     </div>
                   )}
@@ -236,51 +237,61 @@ const ModuleDashboard = () => {
           setSelectedModule(null);
         }
       }}>
-        <DialogContent data-testid="request-hours-dialog">
+        <DialogContent className="glass-card sm:max-w-md border-border/50" data-testid="request-hours-dialog">
           <DialogHeader>
-            <DialogTitle>Request Additional Hours</DialogTitle>
+            <DialogTitle className="font-display text-xl">Request Additional Hours</DialogTitle>
           </DialogHeader>
           {selectedModule && (
-            <form onSubmit={handleSubmitRequest} className="space-y-4">
-              <div className="p-3 bg-slate-50 dark:bg-slate-700/50 rounded-lg">
-                <p className="text-sm text-slate-600 dark:text-slate-300">
-                  <span className="font-medium">Module:</span> {selectedModule.name}
+            <form onSubmit={handleSubmitRequest} className="space-y-5">
+              <div className="p-4 bg-muted/40 rounded-xl border border-border/50 space-y-2">
+                <p className="text-sm flex justify-between">
+                  <span className="text-muted-foreground">Module:</span>
+                  <span className="font-semibold text-foreground">{selectedModule.name}</span>
                 </p>
-                <p className="text-sm text-slate-600 dark:text-slate-300">
-                  <span className="font-medium">Current Hours:</span> {selectedModule.allocated_hours}h
+                <div className="h-px bg-border/50 my-1"></div>
+                <p className="text-sm flex justify-between">
+                  <span className="text-muted-foreground">Current Allocated:</span>
+                  <span className="font-mono">{selectedModule.allocated_hours}h</span>
                 </p>
-                <p className="text-sm text-slate-600 dark:text-slate-300">
-                  <span className="font-medium">Remaining:</span> {selectedModule.remaining_hours.toFixed(1)}h
+                <p className="text-sm flex justify-between">
+                  <span className="text-muted-foreground">Remaining:</span>
+                  <span className={`font-mono font-bold ${getStatusColor(selectedModule)}`}>
+                    {selectedModule.remaining_hours.toFixed(1)}h
+                  </span>
                 </p>
               </div>
 
-              <div>
-                <Label>Additional Hours Needed *</Label>
+              <div className="space-y-2">
+                <Label htmlFor="hours">Additional Hours Needed *</Label>
                 <Input
+                  id="hours"
                   type="number"
                   step="0.5"
                   min="0.5"
                   value={requestForm.requested_hours}
                   onChange={(e) => setRequestForm({ ...requestForm, requested_hours: e.target.value })}
-                  placeholder="e.g., 10"
+                  placeholder="e.g., 5.0"
                   required
+                  className="bg-background/50 border-input focus:bg-background"
                   data-testid="request-hours-input"
                 />
               </div>
 
-              <div>
-                <Label>Reason for Request *</Label>
+              <div className="space-y-2">
+                <Label htmlFor="reason">Reason for Request *</Label>
                 <Textarea
+                  id="reason"
                   value={requestForm.reason}
                   onChange={(e) => setRequestForm({ ...requestForm, reason: e.target.value })}
-                  rows={4}
-                  placeholder="Explain why additional hours are needed..."
+                  rows={3}
+                  placeholder="Explain why these hours are needed..."
                   required
+                  className="bg-background/50 border-input focus:bg-background resize-none"
                   data-testid="request-reason-input"
                 />
               </div>
 
-              <Button type="submit" className="w-full" data-testid="submit-request">
+              <Button type="submit" className="w-full font-semibold" data-testid="submit-request">
                 Submit Request
               </Button>
             </form>
@@ -292,3 +303,4 @@ const ModuleDashboard = () => {
 };
 
 export default ModuleDashboard;
+

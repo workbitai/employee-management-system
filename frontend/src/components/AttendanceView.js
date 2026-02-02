@@ -5,6 +5,7 @@ import { LogIn, LogOut as LogOutIcon, Calendar as CalendarIcon } from 'lucide-re
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { toISTTimeString, toISTDateString } from '../utils/timezone';
+import { formatTimeHHMM } from '../utils/timeFormatter';
 import { useServerTime } from '../hooks/useServerTime';
 
 const AttendanceView = () => {
@@ -111,7 +112,7 @@ const AttendanceView = () => {
   const handleCheckOut = async () => {
     try {
       const response = await api.put('/api/attendance/checkout');
-      toast.success(`Checked out successfully. Total: ${response.data.total_hours.toFixed(2)}h`);
+      toast.success(`Checked out successfully. Total: ${formatTimeHHMM(response.data.total_hours)}`);
       fetchAttendance();
     } catch (error) {
       toast.error(error.response?.data?.detail || 'Failed to check out');
@@ -218,20 +219,18 @@ const AttendanceView = () => {
                   Check In: {toISTTimeString(todayAttendance.check_in)} IST
                 </p>
                 {todayAttendance.check_out && (
-                  <>
-                    <p className="text-sm">
-                      Check Out: {toISTTimeString(todayAttendance.check_out)} IST
-                    </p>
-                    <p className="text-sm font-bold">
-                      Total: {todayAttendance.total_hours.toFixed(2)}h
-                    </p>
-                  </>
+                  <p className="text-sm">
+                    Check Out: {toISTTimeString(todayAttendance.check_out)} IST
+                  </p>
                 )}
+                <p className="text-sm font-bold">
+                  Total: {formatTimeHHMM(todayAttendance.total_hours || 0)}
+                </p>
               </div>
             )}
           </div>
           <div className="flex gap-3">
-            {!todayAttendance && (
+            {(!todayAttendance || todayAttendance.check_out) && (
               <Button
                 onClick={handleCheckIn}
                 className="bg-white dark:bg-slate-800 text-blue-900 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20"
@@ -330,6 +329,9 @@ const AttendanceView = () => {
                 <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Check In</th>
                 <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Check Out</th>
                 <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Total Hours</th>
+                {(user?.role === 'manager' || user?.role === 'ceo') && (
+                  <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Active</th>
+                )}
                 <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Status</th>
               </tr>
             </thead>
@@ -351,7 +353,7 @@ const AttendanceView = () => {
                 
                 return displayAttendance.length === 0 ? (
                   <tr>
-                    <td colSpan={isCEOOrManager ? 6 : 5} className="p-8 text-center text-slate-500 dark:text-slate-400">
+                    <td colSpan={isCEOOrManager ? 7 : 5} className="p-8 text-center text-slate-500 dark:text-slate-400">
                       {isCEOOrManager 
                         ? viewMode === 'day' 
                           ? `No attendance records found for ${new Date(selectedDate).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`
@@ -390,8 +392,25 @@ const AttendanceView = () => {
                     {att.status === 'absent' ? '-' : (att.check_out ? `${toISTTimeString(att.check_out)} IST` : '-')}
                   </td>
                   <td className="p-4 text-slate-600 dark:text-slate-300">
-                    {att.status === 'absent' ? '-' : (att.total_hours > 0 ? `${att.total_hours.toFixed(2)}h` : '-')}
+                    {att.status === 'absent' ? '-' : (att.total_hours > 0 ? formatTimeHHMM(att.total_hours) : '-')}
                   </td>
+                  {(user?.role === 'manager' || user?.role === 'ceo') && (
+                    <td className="p-4">
+                      {att.status === 'absent' ? (
+                        <span className="px-2 py-1 rounded-full text-xs font-medium bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
+                          Inactive
+                        </span>
+                      ) : att.check_in && !att.check_out ? (
+                        <span className="px-2 py-1 rounded-full text-xs font-medium bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300">
+                          Active
+                        </span>
+                      ) : (
+                        <span className="px-2 py-1 rounded-full text-xs font-medium bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
+                          Inactive
+                        </span>
+                      )}
+                    </td>
+                  )}
                   <td className="p-4">
                     <span className={`px-2 py-1 rounded-full text-xs font-medium ${
                       att.status === 'present' ? 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300' : 'bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-300'

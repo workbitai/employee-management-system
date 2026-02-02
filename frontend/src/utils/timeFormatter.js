@@ -150,6 +150,23 @@ export const formatTimeCompact = (decimalHours) => {
   return formatTimeFromHours(decimalHours, false);
 };
 
+export const formatTimeHHMM = (decimalHours) => {
+  if (decimalHours === null || decimalHours === undefined || isNaN(decimalHours)) {
+    return '00:00';
+  }
+
+  const hours = Number(decimalHours);
+  if (hours < 0) {
+    return '00:00';
+  }
+
+  const totalSeconds = Math.round(hours * 3600);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+};
+
 /**
  * Format time for detailed display (with seconds)
  * Used for timer displays and detailed views

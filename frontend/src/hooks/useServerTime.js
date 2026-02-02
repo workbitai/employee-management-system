@@ -72,7 +72,8 @@ export const useServerTime = () => {
   // Get server date (YYYY-MM-DD format) - for attendance and date-based operations
   const getServerDate = () => {
     const serverTime = getServerTime();
-    return new Date(serverTime).toISOString().split('T')[0];
+    const istOffset = 5.5 * 60 * 60 * 1000;
+    return new Date(serverTime + istOffset).toISOString().split('T')[0];
   };
 
   return {
