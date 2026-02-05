@@ -49,7 +49,7 @@ const Dashboard = () => {
     { path: '/', icon: LayoutDashboard, label: 'Dashboard', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/users', icon: Users, label: 'User Management', roles: ['ceo'] },
     { path: '/user-activity', icon: Activity, label: 'User Activity', roles: ['ceo'] },
-    { path: '/attendance-summary', icon: CalendarDays, label: 'Attendance Summary', roles: ['ceo'] },
+    { path: '/attendance-summary', icon: CalendarDays, label: 'Attendance Summary', roles: ['ceo', 'manager'] },
     { path: '/calendar', icon: CalendarDays, label: 'Calendar', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/payroll', icon: DollarSign, label: 'Payroll', roles: ['ceo'] },
     { path: '/file-management', icon: HardDrive, label: 'File Storage', roles: ['ceo', 'manager'] },
@@ -368,7 +368,7 @@ const Dashboard = () => {
               {user?.role === 'ceo' && <Route path="/users" element={<UserManagement />} />}
               {user?.role === 'ceo' && <Route path="/payroll" element={<PayrollView />} />}
               {user?.role === 'ceo' && <Route path="/user-activity" element={<UserActivityDashboard />} />}
-              {user?.role === 'ceo' && <Route path="/attendance-summary" element={<CeoAttendanceSummary />} />}
+              {['ceo', 'manager'].includes(user?.role) && <Route path="/attendance-summary" element={<CeoAttendanceSummary />} />}
               {['ceo', 'manager'].includes(user?.role) && <Route path="/file-management" element={<FileManagement />} />}
               <Route path="/calendar" element={<CalendarView />} />
               <Route path="/estimation-requests" element={<EstimationRequestsView />} />

@@ -10,6 +10,8 @@ const CeoAttendanceSummary = () => {
   const { user } = useAuth();
   const { getServerDate } = useServerTime();
 
+  const canViewSummary = user?.role === 'ceo' || user?.role === 'manager';
+
   const [users, setUsers] = useState([]);
   const [selectedUserId, setSelectedUserId] = useState('');
   const [selectedMonth, setSelectedMonth] = useState(() => {
@@ -38,10 +40,10 @@ const CeoAttendanceSummary = () => {
       }
     };
 
-    if (user?.role === 'ceo') {
+    if (canViewSummary) {
       fetchUsers();
     }
-  }, [user, selectedUserId]);
+  }, [canViewSummary, selectedUserId]);
 
   useEffect(() => {
     const fetchSummary = async () => {
@@ -60,14 +62,14 @@ const CeoAttendanceSummary = () => {
       }
     };
 
-    if (user?.role === 'ceo') {
+    if (canViewSummary) {
       fetchSummary();
     }
-  }, [user, selectedUserId, selectedMonth]);
+  }, [canViewSummary, selectedUserId, selectedMonth]);
 
   const selectedUser = useMemo(() => users.find(u => u.id === selectedUserId), [users, selectedUserId]);
 
-  if (user?.role !== 'ceo') {
+  if (!canViewSummary) {
     return (
       <div className="p-6" data-testid="ceo-attendance-summary">
         <div className="text-slate-900 dark:text-slate-100">Access denied</div>
