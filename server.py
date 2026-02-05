@@ -2863,7 +2863,7 @@ async def get_ceo_attendance_monthly_summary(
     month: str,  # YYYY-MM
     current_user: User = Depends(get_current_user)
 ):
-    if current_user.role != UserRole.CEO:
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
         raise HTTPException(status_code=403, detail="Access denied")
 
     try:
