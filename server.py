@@ -2758,7 +2758,7 @@ async def get_attendance(
             query = {"user_id": current_user.id}  # Regular users see only their own
         
         # Add date or month filter if provided (for CEO/Manager views)
-        if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+       #  if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
             if date:
                 # Specific date filter (day-wise view)
                 query["date"] = date
