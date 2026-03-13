@@ -31,7 +31,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-
 def _parse_dt(value: Any) -> Optional[datetime]:
     if value is None:
         return None
