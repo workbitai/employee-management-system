@@ -738,6 +738,7 @@ class Attendance(BaseModel):
     check_out: Optional[datetime] = None
     status: str = "present"
     total_hours: float = 0.0
+    working_hours: Optional[float] = 0.0
     sessions: List[dict] = []  # List of {check_in, check_out} objects
 
 class ChatStream(BaseModel):
@@ -1078,6 +1079,7 @@ async def init_ceo_user():
 @api_router.post("/auth/login", response_model=Token)
 async def login(credentials: UserLogin):
     user_doc = await db.users.find_one({"email": credentials.email}, {"_id": 0})
+    # # print("user doc",user_doc)
     if not user_doc or not verify_password(credentials.password, user_doc['password']):
         raise HTTPException(status_code=401, detail="Incorrect email or password")
     
@@ -2758,7 +2760,7 @@ async def get_attendance(
             query = {"user_id": current_user.id}  # Regular users see only their own
         
         # Add date or month filter if provided (for CEO/Manager views)
-       #  if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        # if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
             if date:
                 # Specific date filter (day-wise view)
                 query["date"] = date
@@ -2842,7 +2844,10 @@ async def get_attendance(
                 if att.get('sessions') is None:
                     att['sessions'] = []
                 now_utc = datetime.now(timezone.utc)
+                att['working_hours'] = att['total_hours']
+                
                 att['total_hours'] = _calculate_attendance_total_hours(att, now_utc)
+
             
             # Ensure status is set
             if not att.get('status'):
