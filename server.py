@@ -1,6 +1,7 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
+from datetime import datetime, timezone
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import certifi
@@ -30,6 +31,7 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
 
 def _parse_dt(value: Any) -> Optional[datetime]:
     if value is None:
@@ -736,9 +738,10 @@ class Attendance(BaseModel):
     check_in: Optional[datetime] = None  # Optional for absent users
     check_out: Optional[datetime] = None
     status: str = "present"
-    total_hours: float = 0.0
+    total_hours: float = 0.0    
     working_hours: Optional[float] = 0.0
     sessions: List[dict] = []  # List of {check_in, check_out} objects
+    # reason: str
 
 class ChatStream(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -921,7 +924,13 @@ class EstimationRequestResponse(BaseModel):
     approved: bool
     reason: Optional[str] = None
 
-# ============== UTILITY FUNCTIONS ==============
+class ManualCheckoutUpdate(BaseModel):
+    user_id: str
+    date: str
+    new_checkout_time: str  # ISO format: "2026-02-13T15:30:00Z"
+    reason: str
+
+# ========================================== UTILITY FUNCTIONS ==========================================
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
@@ -2861,6 +2870,70 @@ async def get_attendance(
         raise HTTPException(status_code=500, detail=f"Failed to fetch attendance: {str(e)}")
 
 
+@api_router.post("/attendance/manual-checkout")
+async def manual_checkout(
+    data: ManualCheckoutUpdate,
+    current_user: User = Depends(get_current_user)
+):
+
+    # Role check
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    # Find attendance record
+    existing = await db.attendance.find_one({
+        "user_id": data.user_id,
+        "date": data.date
+    })
+
+    if not existing:
+        raise HTTPException(status_code=404, detail="Record not found")
+
+    sessions = existing.get("sessions", []) or []
+
+    # Find active session
+    active_idx = next(
+        (i for i, s in enumerate(sessions) if s.get("check_out") is None),
+        -1
+    )
+
+    if active_idx == -1:
+        raise HTTPException(status_code=400, detail="No active check-in found")
+
+    # Parse ISO UTC time
+    try:
+        checkout_dt = datetime.fromisoformat(
+            data.new_checkout_time.replace("Z", "+00:00")
+        )
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid datetime format")
+
+    # Update session checkout
+    sessions[active_idx]["check_out"] = checkout_dt.isoformat()
+
+    # Recalculate total hours
+    updated_record = {**existing, "sessions": sessions}
+    total_hours = _calculate_attendance_total_hours(updated_record, checkout_dt)
+
+    # Update DB
+    await db.attendance.update_one(
+        {"_id": existing["_id"]},
+        {
+            "$set": {
+                "check_out": checkout_dt.isoformat(),
+                "total_hours": total_hours,
+                "sessions": sessions,
+                "manual_adjustment_reason": data.reason,
+                "status": "present"
+            }
+        }
+    )
+
+    return {
+        "message": "Checkout updated successfully",
+        "total_hours": total_hours,
+        "checkout_time_utc": checkout_dt.isoformat()
+    }
 @api_router.get("/attendance/ceo/summary")
 async def get_ceo_attendance_monthly_summary(
     user_id: str,
@@ -4066,9 +4139,98 @@ async def delete_bug(bug_id: str, current_user: User = Depends(get_current_user)
 
 # ============== PAYROLL SYSTEM ==============
 
+# @api_router.get("/payroll/users")
+# async def get_payroll_users(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
+#     """Get payroll data for all users for a specific month. Uses CENTRALIZED calculation."""
+#     if current_user.role != UserRole.CEO:
+#         raise HTTPException(status_code=403, detail="Only CEO can access payroll")
+    
+#     # Get all users except CEO
+#     users = await db.users.find({
+#         "role": {"$ne": UserRole.CEO},
+#         "is_active": True
+#     }, {"_id": 0}).to_list(1000)
+    
+#     if not month:
+#         month = datetime.now().strftime("%Y-%m")
+    
+#     # Parse month to get year and month
+#     parsed_month = month.split('-')
+#     year = int(parsed_month[0])
+#     month_num = int(parsed_month[1])
+    
+#     # Get working days and calculate required hours
+#     from calendar import monthrange
+#     _, num_days = monthrange(year, month_num)
+    
+#     # Get calendar events for this month
+#     start_date = f"{year}-{month_num:02d}-01"
+#     end_date = f"{year}-{month_num:02d}-{num_days:02d}"
+    
+#     events = await db.calendar_events.find({
+#         'date': {'$gte': start_date, '$lte': end_date},
+#         'event_type': {'$in': ['holiday', 'vacation']}
+#     }, {"_id": 0}).to_list(length=None)
+    
+#     event_dates = {event['date'] for event in events}
+#     working_days = 0
+    
+#     for day in range(1, num_days + 1):
+#         date_obj = datetime(year, month_num, day)
+#         date_str = f"{year}-{month_num:02d}-{day:02d}"
+        
+#         # Only count if not Sunday and not a holiday event
+#         if date_obj.weekday() != 6 and date_str not in event_dates:
+#             working_days += 1
+    
+#     required_working_hours = working_days * 9
+    
+#     payroll_data = []
+#     for user in users:
+#         # Get all timelogs for the month using start_time (not created_at for accuracy)
+#         start_of_month = datetime(year, month_num, 1).replace(tzinfo=timezone.utc)
+#         end_of_month = datetime(year, month_num, num_days, 23, 59, 59).replace(tzinfo=timezone.utc)
+        
+#         timelogs = await db.timelogs.find({
+#             "user_id": user['id'],
+#             "start_time": {
+#                 "$gte": start_of_month.isoformat(),
+#                 "$lte": end_of_month.isoformat()
+#             }
+#         }, {"_id": 0}).to_list(1000)
+        
+#         # Calculate total hours using CENTRALIZED calculation
+#         total_hours = 0.0
+#         for log in timelogs:
+#             duration = calculate_timer_duration(log)
+#             total_hours += duration
+        
+#         hourly_rate = user.get('hourly_rate', 0) or 0
+#         salary = user.get('salary', 0) or 0
+        
+#         # Calculate hourly rate from salary if not explicitly set
+#         if not hourly_rate and salary and required_working_hours > 0:
+#             hourly_rate = salary / required_working_hours
+        
+#         payroll_data.append({
+#             "user_id": user['id'],
+#             "user_name": user['name'],
+#             "email": user['email'],
+#             "role": user['role'],
+#             "hourly_rate": round(hourly_rate, 2) if hourly_rate else 0,
+#             "salary": salary,
+#             "total_hours": round(total_hours, 2),  # Total hours worked (no pending/approved split)
+#             "required_hours": required_working_hours,  # Required hours for the month
+#             "working_days": working_days,
+#             "computed_salary": round(hourly_rate * total_hours, 2) if hourly_rate and total_hours else 0
+#         })
+    
+#     return payroll_data
+
+
 @api_router.get("/payroll/users")
 async def get_payroll_users(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
-    """Get payroll data for all users for a specific month. Uses CENTRALIZED calculation."""
+    """Get payroll data for all users for a specific month from attendance table."""
     if current_user.role != UserRole.CEO:
         raise HTTPException(status_code=403, detail="Only CEO can access payroll")
     
@@ -4101,12 +4263,9 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
     
     event_dates = {event['date'] for event in events}
     working_days = 0
-    
     for day in range(1, num_days + 1):
         date_obj = datetime(year, month_num, day)
         date_str = f"{year}-{month_num:02d}-{day:02d}"
-        
-        # Only count if not Sunday and not a holiday event
         if date_obj.weekday() != 6 and date_str not in event_dates:
             working_days += 1
     
@@ -4114,24 +4273,18 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
     
     payroll_data = []
     for user in users:
-        # Get all timelogs for the month using start_time (not created_at for accuracy)
-        start_of_month = datetime(year, month_num, 1).replace(tzinfo=timezone.utc)
-        end_of_month = datetime(year, month_num, num_days, 23, 59, 59).replace(tzinfo=timezone.utc)
-        
-        timelogs = await db.timelogs.find({
+        # Attendance records fetch karna
+        attendance_records = await db.attendance.find({
             "user_id": user['id'],
-            "start_time": {
-                "$gte": start_of_month.isoformat(),
-                "$lte": end_of_month.isoformat()
+            "date": {
+                "$gte": start_date,
+                "$lte": end_date
             }
-        }, {"_id": 0}).to_list(1000)
+        }, {"total_hours": 1, "_id": 0}).to_list(length=None)
         
-        # Calculate total hours using CENTRALIZED calculation
-        total_hours = 0.0
-        for log in timelogs:
-            duration = calculate_timer_duration(log)
-            total_hours += duration
-        
+        # Total hours ka sum nikalna
+        total_hours = sum(record.get('total_hours', 0) for record in attendance_records)
+        present_days = len(attendance_records)
         hourly_rate = user.get('hourly_rate', 0) or 0
         salary = user.get('salary', 0) or 0
         
@@ -4146,9 +4299,11 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
             "role": user['role'],
             "hourly_rate": round(hourly_rate, 2) if hourly_rate else 0,
             "salary": salary,
-            "total_hours": round(total_hours, 2),  # Total hours worked (no pending/approved split)
-            "required_hours": required_working_hours,  # Required hours for the month
+            "total_hours": round(total_hours, 2),
+            "required_hours": required_working_hours,
             "working_days": working_days,
+            "present_days": present_days,
+            "present_hours":(present_days * 9),
             "computed_salary": round(hourly_rate * total_hours, 2) if hourly_rate and total_hours else 0
         })
     
