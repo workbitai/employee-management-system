@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form,Body
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from datetime import datetime, timezone
@@ -741,7 +741,10 @@ class Attendance(BaseModel):
     total_hours: float = 0.0    
     working_hours: Optional[float] = 0.0
     sessions: List[dict] = []  # List of {check_in, check_out} objects
-    # reason: str
+    manual_adjustment_reason: Optional[str] = None
+
+class DeleteMessagesRequest(BaseModel):
+    message_ids: List[str]
 
 class ChatStream(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -1087,7 +1090,7 @@ async def init_ceo_user():
 @api_router.post("/auth/login", response_model=Token)
 async def login(credentials: UserLogin):
     user_doc = await db.users.find_one({"email": credentials.email}, {"_id": 0})
-    # # print("user doc",user_doc)
+    # # # print("user doc",user_doc)
     if not user_doc or not verify_password(credentials.password, user_doc['password']):
         raise HTTPException(status_code=401, detail="Incorrect email or password")
     
@@ -2743,6 +2746,51 @@ async def check_out(current_user: User = Depends(get_current_user)):
     )
     return {"message": "Checked out successfully", "total_hours": total_hours}
 
+@api_router.get("/attendance/check-pending-checkout")
+async def check_pending_checkout(current_user: User = Depends(get_current_user)):
+    # 1. Sabse recent record dhundna (Sirf 1 record)
+    # Hum 'date' aur 'sessions.check_in' ke hisaab se sort karenge taaki latest mil sake
+    last_record = await db.attendance.find(
+        {
+            "user_id": current_user.id,
+            "date": {"$ne": today_str} # Sirf purani dates check karega
+        },
+        {"_id": 1, "date": 1, "sessions": 1}
+    ).sort([("date", -1), ("_id", -1)]).to_list(1)
+
+    if not last_record:
+        return {"has_pending": False}
+
+    record = last_record[0]
+    sessions = record.get("sessions", [])
+
+    if not sessions or sessions[-1].get("check_out") is not None:
+        return {"has_pending": False}
+
+    # 2. Check karna ki kya aakhri session mein check_out 'None' hai?
+    last_session = sessions[-1] # Sabse aakhri session
+    
+    admin_user = await db.users.find_one(
+        {"role": {"$in": ["ceo", "manager"]}}, 
+        {"id": 1} # Sirf ID chahiye
+    )
+    
+    admin_id = admin_user["id"] if admin_user else None
+    if last_session.get("check_out") is None:
+        # User ne check-out nahi kiya hai
+        return {
+            "has_pending": True,
+            "record_id": str(record["_id"]),
+            "date": record["date"],
+            "check_in_time": last_session.get("check_in"),
+            "admin_id": admin_id,
+            "message": f"Looks like you forgot to check out on {record['date']}. Please update your status."
+        }
+
+    return {"has_pending": False}
+
+
+
 @api_router.get("/attendance", response_model=List[Attendance])
 async def get_attendance(
     user_id: Optional[str] = None, 
@@ -2853,7 +2901,7 @@ async def get_attendance(
                     att['sessions'] = []
                 now_utc = datetime.now(timezone.utc)
                 att['working_hours'] = att['total_hours']
-                
+                att['manual_adjustment_reason'] = att.get('manual_adjustment_reason', None)
                 att['total_hours'] = _calculate_attendance_total_hours(att, now_utc)
 
             
@@ -2870,17 +2918,81 @@ async def get_attendance(
         raise HTTPException(status_code=500, detail=f"Failed to fetch attendance: {str(e)}")
 
 
+# @api_router.post("/attendance/manual-checkout")
+# async def manual_checkout(
+#     data: ManualCheckoutUpdate,
+#     current_user: User = Depends(get_current_user)
+# ):
+
+#     # Role check
+#     if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+#         raise HTTPException(status_code=403, detail="Not authorized")
+
+#     # Find attendance record
+#     existing = await db.attendance.find_one({
+#         "user_id": data.user_id,
+#         "date": data.date
+#     })
+
+#     if not existing:
+#         raise HTTPException(status_code=404, detail="Record not found")
+
+#     sessions = existing.get("sessions", []) or []
+
+#     # Find active session
+#     active_idx = next(
+#         (i for i, s in enumerate(sessions) if s.get("check_out") is None),
+#         -1
+#     )
+
+#     if active_idx == -1:
+#         raise HTTPException(status_code=400, detail="No active check-in found")
+
+#     # Parse ISO UTC time
+#     try:
+#         checkout_dt = datetime.fromisoformat(
+#             data.new_checkout_time.replace("Z", "+00:00")
+#         )
+#     except Exception:
+#         raise HTTPException(status_code=400, detail="Invalid datetime format")
+
+#     # Update session checkout
+#     sessions[active_idx]["check_out"] = checkout_dt.isoformat()
+
+#     # Recalculate total hours
+#     updated_record = {**existing, "sessions": sessions}
+#     total_hours = _calculate_attendance_total_hours(updated_record, checkout_dt)
+
+#     # Update DB
+#     await db.attendance.update_one(
+#         {"_id": existing["_id"]},
+#         {
+#             "$set": {
+#                 "check_out": checkout_dt.isoformat(),
+#                 "total_hours": total_hours,
+#                 "sessions": sessions,
+#                 "manual_adjustment_reason": data.reason,
+#                 "status": "present"
+#             }
+#         }
+#     )
+#     return {
+#         "message": "Checkout updated successfully",
+#         "total_hours": total_hours,
+#         "checkout_time_utc": checkout_dt.isoformat()
+#     }
+
+
 @api_router.post("/attendance/manual-checkout")
 async def manual_checkout(
     data: ManualCheckoutUpdate,
     current_user: User = Depends(get_current_user)
 ):
-
-    # Role check
+    # 1. Role check (CEO/Manager only)
     if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    # Find attendance record
+    # 2. Find attendance record
     existing = await db.attendance.find_one({
         "user_id": data.user_id,
         "date": data.date
@@ -2891,7 +3003,7 @@ async def manual_checkout(
 
     sessions = existing.get("sessions", []) or []
 
-    # Find active session
+    # 3. Find active session
     active_idx = next(
         (i for i, s in enumerate(sessions) if s.get("check_out") is None),
         -1
@@ -2900,7 +3012,7 @@ async def manual_checkout(
     if active_idx == -1:
         raise HTTPException(status_code=400, detail="No active check-in found")
 
-    # Parse ISO UTC time
+    # 4. Parse Time
     try:
         checkout_dt = datetime.fromisoformat(
             data.new_checkout_time.replace("Z", "+00:00")
@@ -2908,14 +3020,13 @@ async def manual_checkout(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid datetime format")
 
-    # Update session checkout
     sessions[active_idx]["check_out"] = checkout_dt.isoformat()
 
-    # Recalculate total hours
+    # 5. Recalculate total hours
     updated_record = {**existing, "sessions": sessions}
     total_hours = _calculate_attendance_total_hours(updated_record, checkout_dt)
 
-    # Update DB
+    # 6. Update DB
     await db.attendance.update_one(
         {"_id": existing["_id"]},
         {
@@ -2929,11 +3040,32 @@ async def manual_checkout(
         }
     )
 
+    # --- 👇 NOTIFICATION LOGIC START 👇 ---
+    
+    # Notification object banana (aapke schema ke hisaab se)
+    new_notification = {
+     "id": str(uuid.uuid4()),
+        "user_id": data.user_id,  # Jis user ka checkout hua usko notification jayegi
+        "sender_id": current_user.id, # Jisne checkout kiya (CEO/Manager)
+        "sender_name": current_user.name,
+        "notification_type": "attendance_update", # "dm" ki jagah attendance type use karein
+        "message": f"Your checkout time for {data.date} has been manually updated by {current_user.name}.",
+        "reference_id": str(existing["_id"]), # Attendance record ki ID
+          "created_at": datetime.now(timezone.utc).isoformat(),
+        "is_read": False
+    }
+
+    # Database mein notification save karna
+    await db.notifications.insert_one(new_notification)
+    
+    # --- 👆 NOTIFICATION LOGIC END 👆 ---
+
     return {
-        "message": "Checkout updated successfully",
+        "message": "Checkout updated successfully and user notified",
         "total_hours": total_hours,
         "checkout_time_utc": checkout_dt.isoformat()
     }
+
 @api_router.get("/attendance/ceo/summary")
 async def get_ceo_attendance_monthly_summary(
     user_id: str,
@@ -4901,6 +5033,20 @@ async def get_dm_conversations(current_user: User = Depends(get_current_user)):
 
 # ============== FILE MANAGEMENT ==============
 
+@api_router.delete("/chat/dm/delete")
+async def delete_direct_messages(
+    request: DeleteMessagesRequest, # Use Pydantic model here
+    current_user: User = Depends(get_current_user)
+):
+    # Ab data access aise karein: request.message_ids
+    message_ids = request.message_ids
+    
+    if current_user.role != UserRole.CEO:
+        raise HTTPException(status_code=403, detail="Only CEO can delete")
+
+    result = await db.direct_messages.delete_many({"id": {"$in": message_ids}})
+    return {"message": f"Deleted {result.deleted_count} messages"}
+    
 @api_router.get("/admin/chat-files/stats")
 async def get_chat_files_stats(current_user: User = Depends(get_current_user)):
     """Get statistics about chat file storage (CEO and Manager only)"""
