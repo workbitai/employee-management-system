@@ -4443,42 +4443,117 @@ async def delete_bug(bug_id: str, current_user: User = Depends(get_current_user)
 #     return payroll_data
 
 
+# @api_router.get("/payroll/users")
+# async def get_payroll_users(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
+#     """Get payroll data for all users for a specific month with half-day deductions."""
+#     if current_user.role != UserRole.CEO:
+#         raise HTTPException(status_code=403, detail="Only CEO can access payroll")
+    
+#     users = await db.users.find({
+#         "role": {"$ne": UserRole.CEO},
+#         "is_active": True
+#     }, {"_id": 0}).to_list(1000)
+    
+#     if not month:
+#         month = datetime.now().strftime("%Y-%m")
+    
+#     parsed_month = month.split('-')
+#     year, month_num = int(parsed_month[0]), int(parsed_month[1])
+#     _, num_days = monthrange(year, month_num)
+    
+#     start_date = f"{year}-{month_num:02d}-01"
+#     end_date = f"{year}-{month_num:02d}-{num_days:02d}"
+    
+#     # Calculate required working days (excluding Sundays and holidays)
+#     events = await db.calendar_events.find({
+#         'date': {'$gte': start_date, '$lte': end_date},
+#         'event_type': {'$in': ['holiday', 'vacation']}
+#     }, {"_id": 0}).to_list(length=None)
+    
+#     event_dates = {event['date'] for event in events}
+#     working_days = 0
+#     for day in range(1, num_days + 1):
+#         date_obj = datetime(year, month_num, day)
+#         date_str = f"{year}-{month_num:02d}-{day:02d}"
+#         if date_obj.weekday() != 6 and date_str not in event_dates:
+#             working_days += 1
+    
+#     required_working_hours = working_days * 9
+    
+#     payroll_data = []
+#     for user in users:
+#         attendance_records = await db.attendance.find({
+#             "user_id": user['id'],
+#             "date": {"$gte": start_date, "$lte": end_date}
+#         }).to_list(length=None)
+        
+#         # Calculate total hours with half-day deduction
+#         total_hours = 0
+#         for record in attendance_records:
+#             # Assuming 'status' field contains 'half-day' or similar
+#             # Adjust condition if your DB uses a boolean flag like 'is_half_day'
+#             record_hours = record.get('total_hours', 0)
+            
+#             if record.get('status') == 'half-day':
+#                 # Deduction: 4.5 hours
+#                 record_hours = max(0, record_hours - 4.5)
+            
+#             total_hours += record_hours
+        
+#         present_days = len(attendance_records)
+#         hourly_rate = user.get('hourly_rate', 0) or 0
+#         salary = user.get('salary', 0) or 0
+#         base_present_hours = present_days * 9
+        
+#         if not hourly_rate and salary and required_working_hours > 0:
+#             hourly_rate = salary / required_working_hours
+        
+#         payroll_data.append({
+#             "user_id": user['id'],
+#             "user_name": user['name'],
+#             "email": user['email'],
+#             "role": user['role'],
+#             "hourly_rate": round(hourly_rate, 2),
+#             "salary": salary,
+#             "total_hours": round(total_hours, 2),
+#             "required_hours": required_working_hours,
+#             "working_days": working_days,
+#             "present_days": present_days,
+#             "present_hours":base_present_hours,
+#             "computed_salary": round(hourly_rate * total_hours, 2) if hourly_rate else 0
+#         })
+    
+#     return payroll_data
+
 @api_router.get("/payroll/users")
 async def get_payroll_users(month: Optional[str] = None, current_user: User = Depends(get_current_user)):
-    """Get payroll data for all users for a specific month with half-day deductions."""
     if current_user.role != UserRole.CEO:
         raise HTTPException(status_code=403, detail="Only CEO can access payroll")
-    
-    users = await db.users.find({
-        "role": {"$ne": UserRole.CEO},
-        "is_active": True
-    }, {"_id": 0}).to_list(1000)
     
     if not month:
         month = datetime.now().strftime("%Y-%m")
     
+    # Date Setup
     parsed_month = month.split('-')
     year, month_num = int(parsed_month[0]), int(parsed_month[1])
     _, num_days = monthrange(year, month_num)
-    
     start_date = f"{year}-{month_num:02d}-01"
     end_date = f"{year}-{month_num:02d}-{num_days:02d}"
     
-    # Calculate required working days (excluding Sundays and holidays)
+    # 1. Required Working Days (Company Standard)
     events = await db.calendar_events.find({
         'date': {'$gte': start_date, '$lte': end_date},
         'event_type': {'$in': ['holiday', 'vacation']}
-    }, {"_id": 0}).to_list(length=None)
-    
+    }).to_list(length=None)
     event_dates = {event['date'] for event in events}
-    working_days = 0
-    for day in range(1, num_days + 1):
-        date_obj = datetime(year, month_num, day)
-        date_str = f"{year}-{month_num:02d}-{day:02d}"
-        if date_obj.weekday() != 6 and date_str not in event_dates:
-            working_days += 1
     
-    required_working_hours = working_days * 9
+    working_days_in_month = sum(1 for d in range(1, num_days + 1) 
+                               if datetime(year, month_num, d).weekday() != 6 
+                               and f"{year}-{month_num:02d}-{d:02d}" not in event_dates)
+    
+    required_monthly_hours = working_days_in_month * 9
+    
+    users = await db.users.find({"role": {"$ne": UserRole.CEO}, "is_active": True}, {"_id": 0}).to_list(1000)
     
     payroll_data = []
     for user in users:
@@ -4487,25 +4562,34 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
             "date": {"$gte": start_date, "$lte": end_date}
         }).to_list(length=None)
         
-        # Calculate total hours with half-day deduction
-        total_hours = 0
-        for record in attendance_records:
-            # Assuming 'status' field contains 'half-day' or similar
-            # Adjust condition if your DB uses a boolean flag like 'is_half_day'
-            record_hours = record.get('total_hours', 0)
-            
-            if record.get('status') == 'half-day':
-                # Deduction: 4.5 hours
-                record_hours = max(0, record_hours - 4.5)
-            
-            total_hours += record_hours
-        
         present_days = len(attendance_records)
-        hourly_rate = user.get('hourly_rate', 0) or 0
-        salary = user.get('salary', 0) or 0
+        total_worked_hours = sum(record.get('total_hours', 0) for record in attendance_records)
         
-        if not hourly_rate and salary and required_working_hours > 0:
-            hourly_rate = salary / required_working_hours
+        # --- AAPKA SPECIFIC LOGIC START ---
+        
+        # 1. Pehle "Present Days" ka quota nikalein (20 days * 9 = 180)
+        # Isse overtime khatam ho jayega.
+        present_quota_hours = present_days * 9
+        
+        # 2. Check karein kitne Half-Days hain (< 4.5 hours)
+        half_days_count = sum(1 for record in attendance_records if record.get('total_hours', 0) < 4.5)
+        half_day_penalty = half_days_count * 4.5
+        
+        # 3. Final Paid Hours: 180 (Quota) - 4.5 (Penalty) = 175.5
+        # Hum actual_worked_hours ko consider hi nahi karenge agar wo quota se zyada hai
+        final_paid_hours = max(0, present_quota_hours - half_day_penalty)
+        
+        # Lekin, agar kisi ne quota se bhi kam kaam kiya hai (e.g. 170 hours), 
+        # toh use wahi milna chahiye. Isliye:
+        actual_payable = min(final_paid_hours, total_worked_hours)
+        
+        # --- AAPKA SPECIFIC LOGIC END ---
+
+        salary = user.get('salary', 0) or 0
+        # Hourly rate hamesha full month standard (e.g. 198 hours) par nikalta hai
+        hourly_rate = user.get('hourly_rate', 0) or (salary / required_monthly_hours if required_monthly_hours > 0 else 0)
+        
+        computed_salary = round(hourly_rate * actual_payable, 2)
         
         payroll_data.append({
             "user_id": user['id'],
@@ -4513,16 +4597,19 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
             "email": user['email'],
             "role": user['role'],
             "hourly_rate": round(hourly_rate, 2),
-            "salary": salary,
-            "total_hours": round(total_hours, 2),
-            "required_hours": required_working_hours,
-            "working_days": working_days,
+            "base_salary": salary,
+            "required_monthly_hours": required_monthly_hours,
             "present_days": present_days,
-            "computed_salary": round(hourly_rate * total_hours, 2) if hourly_rate else 0
+            "actual_worked_hours": round(total_worked_hours, 2),
+            "present_quota_limit": present_quota_hours,
+            "half_day_penalty_hours": half_day_penalty,
+            "total_hours":round(actual_payable, 2),
+            "required_hours":required_monthly_hours,
+            "final_paid_hours": round(actual_payable, 2),
+            "computed_salary": computed_salary
         })
     
     return payroll_data
-
 @api_router.get("/payroll/timesheet/{user_id}")
 async def get_user_timesheet(user_id: str, month: Optional[str] = None, current_user: User = Depends(get_current_user)):
     if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
