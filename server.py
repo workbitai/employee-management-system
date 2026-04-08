@@ -21,7 +21,7 @@ import aiofiles
 import json
 import pytz
 
-#from db import db
+from db import db
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -177,8 +177,9 @@ api_router = APIRouter(prefix="/api")
 
 # ---------- HEALTH ----------
 @app.head("/healthz")
-async def healthz():
-    return Response(status_code=200)
+async def healthz() -> Dict[str, Any]:
+    return {"ok": True, "ts": datetime.utcnow().isoformat()}
+
 # ---------- SERVER TIME (for timer calculations independent of system time changes) ----------
 @api_router.get("/time/now")
 async def get_server_time():
@@ -2747,14 +2748,13 @@ async def check_out(current_user: User = Depends(get_current_user)):
     return {"message": "Checked out successfully", "total_hours": total_hours}
 
 @api_router.get("/attendance/check-pending-checkout")
-aasync def check_pending_checkout(current_user: User = Depends(get_current_user)):
-    now = datetime.now(timezone.utc)
-    today_str = _ist_date_str(now)  # ← આ add કરો
-    
+async def check_pending_checkout(current_user: User = Depends(get_current_user)):
+    # 1. Sabse recent record dhundna (Sirf 1 record)
+    # Hum 'date' aur 'sessions.check_in' ke hisaab se sort karenge taaki latest mil sake
     last_record = await db.attendance.find(
         {
             "user_id": current_user.id,
-            "date": {"$ne": today_str}
+            "date": {"$ne": today_str} # Sirf purani dates check karega
         },
         {"_id": 1, "date": 1, "sessions": 1}
     ).sort([("date", -1), ("_id", -1)]).to_list(1)
