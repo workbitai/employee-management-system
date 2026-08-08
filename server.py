@@ -4681,6 +4681,9 @@ async def update_bug(bug_id: str, updates: dict, current_user: User = Depends(ge
     
     return Bug(**bug_doc)
 
+
+
+
 @api_router.delete("/bugs/{bug_id}")
 async def delete_bug(bug_id: str, current_user: User = Depends(get_current_user)):
     if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
