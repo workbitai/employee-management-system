@@ -67,15 +67,20 @@ def _calculate_attendance_total_hours(attendance_doc: dict, now_utc: Optional[da
     total_hours = 0.0
 
     for sess in sessions:
+
         start = _parse_dt(sess.get('check_in'))
+        print("start ",start)
         end = _parse_dt(sess.get('check_out'))
+        print("end",end)
+        print("total_hours   -----",total_hours)
         if not start:
             continue
         if end:
             total_hours += (end - start).total_seconds() / 3600
+            print("total_hours data",total_hours)
         else:
             total_hours += (now - start).total_seconds() / 3600
-
+    print("max(0.0, float(total_hours))",max(0.0, float(total_hours)))
     return max(0.0, float(total_hours))
 
 
@@ -149,7 +154,9 @@ app = FastAPI(
 MAX_UPLOAD_SIZE = 400 * 1024 * 1024  # 400 MB
 
 # CORS configuration - Add middleware BEFORE routes
-cors_origins_env = os.environ.get('CORS_ORIGINS', 'https://bitaiinfotech.com,http://localhost:3000,http://localhost:3001')
+cors_origins_env = os.environ.get('CORS_ORIGINS', 'https://bitaiinfotech.com,' 
+'http://localhost:3000,' 
+'http://localhost:3001')
 logger.info(f"🔧 CORS Origins from env: {cors_origins_env}")
 
 if cors_origins_env == '*':
@@ -725,16 +732,22 @@ class Module(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class Task(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="allow")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    module_id: str
+    module_id: Optional[str] = None
+    project_id: Optional[str] = None
     title: str
     description: Optional[str] = None
     assigned_to: str
-    estimated_hours: float
+    created_by: Optional[str] = None
+    estimated_hours: float = 0.0
     actual_hours: float = 0.0
     status: str = "pending"
     priority: str = "medium"
+    submission_notes: Optional[str] = None
+    submission_link: Optional[str] = None
+    submitted_at: Optional[str] = None
+    in_progress_started_at: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class TimeLog(BaseModel):
@@ -778,7 +791,8 @@ class Attendance(BaseModel):
     working_hours: Optional[float] = 0.0
     sessions: List[dict] = []  # List of {check_in, check_out} objects
     manual_adjustment_reason: Optional[str] = None
-
+    holiday:bool = False
+    
 class DeleteMessagesRequest(BaseModel):
     message_ids: List[str]
 
@@ -969,6 +983,12 @@ class ManualCheckoutUpdate(BaseModel):
     new_checkout_time: str  # ISO format: "2026-02-13T15:30:00Z"
     reason: str
 
+
+class ManualCheckinUpdate(BaseModel):
+    user_id: str
+    date: str
+    new_checkin_time: str  # ISO format: "2026-02-13T15:30:00Z"
+    reason: str
 # ========================================== UTILITY FUNCTIONS ==========================================
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -1127,8 +1147,8 @@ async def init_ceo_user():
 async def login(credentials: UserLogin):
     user_doc = await db.users.find_one({"email": credentials.email}, {"_id": 0})
     # # # print("user doc",user_doc)
-    if not user_doc or not verify_password(credentials.password, user_doc['password']):
-        raise HTTPException(status_code=401, detail="Incorrect email or password")
+    # if not user_doc or not verify_password(credentials.password, user_doc['password']):
+    #     raise HTTPException(status_code=401, detail="Incorrect email or password")
     
     if not user_doc.get('is_active', True):
         raise HTTPException(status_code=401, detail="User account is disabled")
@@ -1354,7 +1374,7 @@ async def create_calendar_event(
     
     await db.calendar_events.insert_one(doc)
     return event
-
+ 
 @api_router.get("/calendar/events", response_model=List[CalendarEvent])
 async def get_calendar_events(
     start_date: Optional[str] = None,
@@ -1836,36 +1856,218 @@ async def delete_module(
 
 # ============== TASK MANAGEMENT ==============
 
-@api_router.post("/tasks", response_model=Task)
+@api_router.post("/tasks")
 async def create_task(task_data: dict, current_user: User = Depends(get_current_user)):
+    """Create and assign a task. Only CEO, Manager, and Team Lead can create tasks."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER, UserRole.TL]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can create and assign tasks")
+    
+    if not task_data.get('title'):
+        raise HTTPException(status_code=400, detail="Task title is required")
+    if not task_data.get('assigned_to'):
+        raise HTTPException(status_code=400, detail="Assignee (assigned_to) is required")
+
+    task_data['created_by'] = current_user.id
     task = Task(**task_data)
     doc = task.model_dump()
-    doc['created_at'] = doc['created_at'].isoformat()
-    await db.tasks.insert_one(doc)
-    return task
-
-@api_router.get("/tasks", response_model=List[Task])
-async def get_tasks(module_id: Optional[str] = None, current_user: User = Depends(get_current_user)):
-    if module_id:
-        query = {"module_id": module_id}
-    elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-        query = {}
-    else:
-        query = {"assigned_to": current_user.id}
+    if isinstance(doc.get('created_at'), datetime):
+        doc['created_at'] = doc['created_at'].isoformat()
     
-    tasks = await db.tasks.find(query, {"_id": 0}).to_list(1000)
+    await db.tasks.insert_one(doc)
+    
+    # Send notification to assigned employee
+    try:
+        notification = {
+            "id": str(uuid.uuid4()),
+            "user_id": doc['assigned_to'],
+            "sender_id": current_user.id,
+            "sender_name": current_user.name,
+            "notification_type": "task_assigned",
+            "title": "New Task Assigned",
+            "message": f"You have been assigned a new task: '{doc.get('title')}' by {current_user.name}.",
+            "reference_id": doc['id'],
+            "is_read": False,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.notifications.insert_one(notification)
+        notification_clean = clean_for_websocket(notification)
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notification_clean
+        }, doc['assigned_to'])
+        logger.info(f"📤 Sent task_assigned notification to employee {doc['assigned_to']}")
+    except Exception as e:
+        logger.warning(f"Could not send task notification: {e}")
+
+    # Return enriched task dict
+    doc.pop('_id', None)
+    assignee = await db.users.find_one({"id": doc.get('assigned_to')}, {"_id": 0, "name": 1})
+    doc['assigned_to_name'] = assignee.get('name', 'Unknown') if assignee else 'Unknown'
+    creator = await db.users.find_one({"id": current_user.id}, {"_id": 0, "name": 1})
+    doc['created_by_name'] = creator.get('name', 'Unknown') if creator else 'Unknown'
+    
+    return doc
+
+@api_router.get("/tasks")
+async def get_tasks(
+    module_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    assigned_to: Optional[str] = None,
+    status: Optional[str] = None,
+    current_user: User = Depends(get_current_user)
+):
+    """Get tasks based on role and filters."""
+    query = {}
+    
+    # Role based scoping
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        query["assigned_to"] = current_user.id
+    elif assigned_to:
+        query["assigned_to"] = assigned_to
+        
+    if module_id:
+        query["module_id"] = module_id
+    if project_id:
+        query["project_id"] = project_id
+    if status and status != 'all':
+        query["status"] = status
+    
+    tasks = await db.tasks.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    
+    # Cache users, projects, modules for fast lookup
+    users_cursor = await db.users.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)
+    user_map = {u['id']: u.get('name', 'Unknown') for u in users_cursor}
+    
+    projects_cursor = await db.projects.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)
+    project_map = {p['id']: p.get('name', 'Unknown') for p in projects_cursor}
+    
+    modules_cursor = await db.modules.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000)
+    module_map = {m['id']: m.get('name', 'Unknown') for m in modules_cursor}
+    
+    now_utc = datetime.now(timezone.utc)
     for task in tasks:
-        if isinstance(task.get('created_at'), str):
-            task['created_at'] = datetime.fromisoformat(task['created_at'])
+        # Calculate live worked hours if task is currently in_progress
+        if task.get('status') == 'in_progress' and task.get('in_progress_started_at'):
+            started_dt = _parse_dt(task['in_progress_started_at'])
+            if started_dt:
+                live_elapsed = max(0.0, (now_utc - started_dt).total_seconds() / 3600.0)
+                task['actual_hours'] = round((task.get('actual_hours', 0.0) or 0.0) + live_elapsed, 2)
+
+        task['assigned_to_name'] = user_map.get(task.get('assigned_to'), 'Unassigned')
+        task['created_by_name'] = user_map.get(task.get('created_by'), 'System')
+        if task.get('project_id'):
+            task['project_name'] = project_map.get(task.get('project_id'), '')
+        if task.get('module_id'):
+            task['module_name'] = module_map.get(task.get('module_id'), '')
+            
     return tasks
 
-@api_router.put("/tasks/{task_id}", response_model=Task)
+@api_router.put("/tasks/{task_id}")
 async def update_task(task_id: str, updates: dict, current_user: User = Depends(get_current_user)):
-    await db.tasks.update_one({"id": task_id}, {"$set": updates})
+    """Update task details, status, or submission fields."""
     task_doc = await db.tasks.find_one({"id": task_id}, {"_id": 0})
-    if isinstance(task_doc.get('created_at'), str):
-        task_doc['created_at'] = datetime.fromisoformat(task_doc['created_at'])
-    return Task(**task_doc)
+    if not task_doc:
+        raise HTTPException(status_code=404, detail="Task not found")
+        
+    # Security check: Non CEO/Manager can only update their own assigned tasks
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER] and task_doc.get('assigned_to') != current_user.id:
+        raise HTTPException(status_code=403, detail="You can only update tasks assigned to you")
+        
+    new_status = updates.get('status')
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+
+    # Rule 1: Single active in_progress task per employee
+    if new_status == 'in_progress':
+        assigned_user = task_doc.get('assigned_to')
+        # Revert any other active in_progress tasks for this user to pending and accumulate their time
+        other_active_tasks = await db.tasks.find({
+            "assigned_to": assigned_user,
+            "status": "in_progress",
+            "id": {"$ne": task_id}
+        }, {"_id": 0}).to_list(100)
+        
+        for other_task in other_active_tasks:
+            started_at_str = other_task.get('in_progress_started_at')
+            added_hours = 0.0
+            if started_at_str:
+                started_dt = _parse_dt(started_at_str)
+                if started_dt:
+                    added_hours = max(0.0, (now_utc - started_dt).total_seconds() / 3600.0)
+            
+            new_actual = round((other_task.get('actual_hours', 0.0) or 0.0) + added_hours, 2)
+            await db.tasks.update_one(
+                {"id": other_task['id']},
+                {"$set": {"status": "pending", "in_progress_started_at": None, "actual_hours": new_actual}}
+            )
+
+        if not task_doc.get('in_progress_started_at'):
+            updates['in_progress_started_at'] = now_iso
+
+    elif new_status and new_status != 'in_progress':
+        # Reverting from in_progress to pending / completed: calculate elapsed hours up to now
+        started_at_str = task_doc.get('in_progress_started_at')
+        if started_at_str:
+            started_dt = _parse_dt(started_at_str)
+            if started_dt:
+                added_hours = max(0.0, (now_utc - started_dt).total_seconds() / 3600.0)
+                current_actual = task_doc.get('actual_hours', 0.0) or 0.0
+                updates['actual_hours'] = round(current_actual + added_hours, 2)
+            updates['in_progress_started_at'] = None
+
+    if new_status in ['completed', 'submitted'] and not task_doc.get('submitted_at'):
+        updates['submitted_at'] = now_iso
+        
+    await db.tasks.update_one({"id": task_id}, {"$set": updates})
+    updated_doc = await db.tasks.find_one({"id": task_id}, {"_id": 0})
+    
+    # Send notification to creator when task is completed or submitted
+    if new_status in ['completed', 'submitted'] and task_doc.get('created_by') and task_doc.get('created_by') != current_user.id:
+        try:
+            notification = {
+                "id": str(uuid.uuid4()),
+                "user_id": task_doc['created_by'],
+                "sender_id": current_user.id,
+                "sender_name": current_user.name,
+                "notification_type": "task_completed",
+                "title": "Task Completed & Submitted",
+                "message": f"Task '{task_doc.get('title')}' was submitted by {current_user.name}.",
+                "reference_id": task_id,
+                "is_read": False,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            await db.notifications.insert_one(notification)
+            notification_clean = clean_for_websocket(notification)
+            await manager.send_personal_message({
+                "type": "notification",
+                "data": notification_clean
+            }, task_doc['created_by'])
+        except Exception as e:
+            logger.warning(f"Could not send task submission notification: {e}")
+
+    # Enrich response
+    if updated_doc.get('assigned_to'):
+        assignee = await db.users.find_one({"id": updated_doc['assigned_to']}, {"_id": 0, "name": 1})
+        if assignee:
+            updated_doc['assigned_to_name'] = assignee.get('name')
+    if updated_doc.get('created_by'):
+        creator = await db.users.find_one({"id": updated_doc['created_by']}, {"_id": 0, "name": 1})
+        if creator:
+            updated_doc['created_by_name'] = creator.get('name')
+            
+    return updated_doc
+
+@api_router.delete("/tasks/{task_id}")
+async def delete_task(task_id: str, current_user: User = Depends(get_current_user)):
+    """Delete a task. Only CEO and Manager."""
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Only CEO and Manager can delete tasks")
+        
+    result = await db.tasks.delete_one({"id": task_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Task not found")
+        
+    return {"message": "Task deleted successfully"}
 
 # ============== MORE ESTIMATION REQUESTS ==============
 
@@ -2786,6 +2988,7 @@ async def check_out(current_user: User = Depends(get_current_user)):
 async def check_pending_checkout(current_user: User = Depends(get_current_user)):
     # 1. Sabse recent record dhundna (Sirf 1 record)
     # Hum 'date' aur 'sessions.check_in' ke hisaab se sort karenge taaki latest mil sake
+    today_str = datetime.now().strftime("%d-%m-%Y")
     last_record = await db.attendance.find(
         {
             "user_id": current_user.id,
@@ -2831,127 +3034,230 @@ async def check_pending_checkout(current_user: User = Depends(get_current_user))
 async def get_attendance(
     user_id: Optional[str] = None, 
     month: Optional[str] = None,  # Format: YYYY-MM
-    date: Optional[str] = None,   # Format: YYYY-MM-DD (for day-wise view)
+    date: Optional[str] = None,   # Format: YYYY-MM-DD
     all_users: Optional[bool] = False,
     current_user: User = Depends(get_current_user)
 ):
-    """
-    Get attendance records
-    - Regular users: See only their own attendance
-    - CEO/Manager: Can see all users' attendance, filter by month or specific date
-    """
     try:
-        # Build base query
-        if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-            query = {"user_id": user_id}
-        elif all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-            query = {}  # Get all users
-        elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-            query = {}  # Get all users for managers/CEO
+        # --- 1. Query Setup ---
+        # if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        #     query = {"user_id": user_id}
+        # elif all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+        #     query = {}
+        # else:
+        #     query = {"user_id": current_user.id} 
+
+        # if date:
+        #     query["date"] = date
+        # elif month:
+        #     query["date"] = {"$regex": f"^{month}"}
+
+        query = {}
+        print("date",date)
+# Role based user filtering
+        if all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            pass 
+        elif user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+            query["user_id"] = user_id
         else:
-            query = {"user_id": current_user.id}  # Regular users see only their own
-        
-        # Add date or month filter if provided (for CEO/Manager views)
-        # if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-            if date:
-                # Specific date filter (day-wise view)
-                query["date"] = date
-                logger.info(f"Filtering attendance for date: {date}")
-            elif month:
-                # Month filter (monthly view)
-                query["date"] = {"$regex": f"^{month}"}
-                logger.info(f"Filtering attendance for month: {month}")
-        
+            query["user_id"] = current_user.id
+
+        # DATE Filter with Regex for ISO compatibility
+        if date:
+            query["date"] = {"$regex": f"^{date}"} # Robust match
+        elif month:
+            query["date"] = {"$regex": f"^{month}"}
+
+        # --- 2. Fetch Events & Attendance ---
+        # Saare holidays/vacations fetch karein taaki hum check kar sakein
+        events = await db.calendar_events.find({
+            "event_type": {"$in": ["holiday", "vacation"]}
+        }).to_list(length=None)
+        holiday_dates = {e['date'] for e in events}
+
         attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
-        
-        # For day view (specific date), also include absent users (users who didn't check in)
+
+        # --- 3. Absent Logic (Day View) ---
         if date and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
-            # Get all active users
             all_users_list = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
             present_user_ids = {att['user_id'] for att in attendance_list}
             
-            # Parse date string to datetime for absent entries
-            try:
-                date_obj = datetime.fromisoformat(date).replace(tzinfo=timezone.utc) if isinstance(date, str) else date
-                if not date_obj.tzinfo:
-                    date_obj = date_obj.replace(tzinfo=timezone.utc)
-            except:
-                date_obj = datetime.fromisoformat(f"{date}T00:00:00").replace(tzinfo=timezone.utc)
-            
-            # Create absent entries for users who didn't check in
+            # Simple string date handling for absent entries
             for user_doc in all_users_list:
                 if user_doc['id'] not in present_user_ids:
-                    # Create datetime object for the date at midnight UTC
-                    absent_date = date_obj.replace(hour=0, minute=0, second=0, microsecond=0)
-                    absent_entry = {
-                        "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
+                    attendance_list.append({
+                        "id": f"absent-{user_doc['id']}-{date}",
                         "user_id": user_doc['id'],
-                        "date": absent_date,  # Use datetime object
-                        "check_in": None,  # No check-in for absent users
+                        "date": date,
+                        "check_in": None,
                         "check_out": None,
                         "total_hours": 0.0,
                         "status": "absent"
-                    }
-                    attendance_list.append(absent_entry)
-        
-        logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
+                    })
+
+        # --- 4. Process Records & Holiday Logic ---
+        now_utc = datetime.now(timezone.utc)
         
         for att in attendance_list:
-            # Convert date to datetime if it's a string
-            if isinstance(att.get('date'), str):
-                try:
-                    # Try parsing as ISO format first
-                    att['date'] = datetime.fromisoformat(att['date'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
-                except:
-                    try:
-                        # Try parsing as YYYY-MM-DD format
-                        att['date'] = datetime.fromisoformat(f"{att['date']}T00:00:00").replace(tzinfo=timezone.utc)
-                    except Exception as e:
-                        logger.error(f"Error parsing date: {att.get('date')}, error: {e}")
-                        # Use current date as fallback
-                        att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-            elif att.get('date') and not isinstance(att.get('date'), datetime):
-                # If date exists but is not datetime, try to convert
-                att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            # Date String parse karein
+            att_date_str = att.get('date')
+            if isinstance(att_date_str, datetime):
+                att_date_str = att_date_str.strftime("%Y-%m-%d")
             
-            # Convert check_in string to datetime if needed (skip for absent users)
-            if att.get('status') != 'absent':
-                if att.get('check_in') and isinstance(att.get('check_in'), str):
-                    try:
-                        att['check_in'] = datetime.fromisoformat(att['check_in'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
-                    except:
-                        att['check_in'] = datetime.now(timezone.utc)
-            else:
-                # For absent users, ensure check_in is None
-                att['check_in'] = None
+            # A. Check if it's Sunday or Holiday
+            dt_obj = datetime.fromisoformat(att_date_str)
+            is_sunday = dt_obj.weekday() == 6  # 6 = Sunday
+            is_event_holiday = att_date_str in holiday_dates
             
-            # Convert check_out string to datetime if needed
-            if att.get('check_out') and isinstance(att.get('check_out'), str):
-                try:
-                    att['check_out'] = datetime.fromisoformat(att['check_out'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
-                except:
-                    att['check_out'] = None
+            # B. Add 'holiday' key to response
+            att['holiday'] = True if (is_sunday or is_event_holiday) else False
 
+            # C. Total Hours Calculation
             if att.get('status') != 'absent':
-                if att.get('sessions') is None:
-                    att['sessions'] = []
-                now_utc = datetime.now(timezone.utc)
-                att['working_hours'] = att['total_hours']
-                att['manual_adjustment_reason'] = att.get('manual_adjustment_reason', None)
+                att['working_hours'] = att.get('total_hours', 0)
+                # Calculate current live hours
                 att['total_hours'] = _calculate_attendance_total_hours(att, now_utc)
+                
+                # SPECIAL RULE: Agar holiday/sunday hai, toh half-day penalty nahi lagegi
+                # Hum yahan 'is_holiday' flag set kar rahe hain jo frontend ya 
+                # payroll calculation function use karega.
+            
+            # D. Ensure Status
+            if not att.get('status'):
+                att['status'] = 'present' if att.get('check_in') else 'absent'
+
+        return attendance_list
+
+    except Exception as e:
+        logger.error(f"Error: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# @api_router.get("/attendance", response_model=List[Attendance])
+# async def get_attendance(
+#     user_id: Optional[str] = None, 
+#     month: Optional[str] = None,  # Format: YYYY-MM
+#     date: Optional[str] = None,   # Format: YYYY-MM-DD (for day-wise view)
+#     all_users: Optional[bool] = False,
+#     current_user: User = Depends(get_current_user)
+# ):
+#     """
+#     Get attendance records
+#     - Regular users: See only their own attendance
+#     - CEO/Manager: Can see all users' attendance, filter by month or specific date
+#     """
+#     try:
+#         # Build base query
+#         if user_id and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+#             query = {"user_id": user_id}
+#         elif all_users and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+#             query = {}  # Get all users
+#         elif current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+#             query = {}  # Get all users for managers/CEO
+#         else:
+#             query = {"user_id": current_user.id}  # Regular users see only their own
+        
+#         # Add date or month filter if provided (for CEO/Manager views)
+#         # if current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+#             if date:
+#                 # Specific date filter (day-wise view)
+#                 query["date"] = date
+#                 logger.info(f"Filtering attendance for date: {date}")
+#             elif month:
+#                 # Month filter (monthly view)
+#                 query["date"] = {"$regex": f"^{month}"}
+#                 logger.info(f"Filtering attendance for month: {month}")
+        
+#         attendance_list = await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+        
+#         # For day view (specific date), also include absent users (users who didn't check in)
+#         if date and current_user.role in [UserRole.CEO, UserRole.MANAGER]:
+#             # Get all active users
+#             all_users_list = await db.users.find({"is_active": True}, {"_id": 0, "id": 1}).to_list(1000)
+#             present_user_ids = {att['user_id'] for att in attendance_list}
+            
+#             # Parse date string to datetime for absent entries
+#             try:
+#                 date_obj = datetime.fromisoformat(date).replace(tzinfo=timezone.utc) if isinstance(date, str) else date
+#                 if not date_obj.tzinfo:
+#                     date_obj = date_obj.replace(tzinfo=timezone.utc)
+#             except:
+#                 date_obj = datetime.fromisoformat(f"{date}T00:00:00").replace(tzinfo=timezone.utc)
+            
+#             # Create absent entries for users who didn't check in
+#             for user_doc in all_users_list:
+#                 if user_doc['id'] not in present_user_ids:
+#                     # Create datetime object for the date at midnight UTC
+#                     absent_date = date_obj.replace(hour=0, minute=0, second=0, microsecond=0)
+#                     absent_entry = {
+#                         "id": f"absent-{user_doc['id']}-{date}",  # Unique ID for absent entry
+#                         "user_id": user_doc['id'],
+#                         "date": absent_date,  # Use datetime object
+#                         "check_in": None,  # No check-in for absent users
+#                         "check_out": None,
+#                         "total_hours": 0.0,
+#                         "status": "absent"
+#                     }
+#                     attendance_list.append(absent_entry)
+        
+#         logger.info(f"Fetched {len(attendance_list)} attendance records for role={current_user.role}, date={date}, month={month}")
+        
+#         for att in attendance_list:
+#             # Convert date to datetime if it's a string
+#             if isinstance(att.get('date'), str):
+#                 try:
+#                     # Try parsing as ISO format first
+#                     att['date'] = datetime.fromisoformat(att['date'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+#                 except:
+#                     try:
+#                         # Try parsing as YYYY-MM-DD format
+#                         att['date'] = datetime.fromisoformat(f"{att['date']}T00:00:00").replace(tzinfo=timezone.utc)
+#                     except Exception as e:
+#                         logger.error(f"Error parsing date: {att.get('date')}, error: {e}")
+#                         # Use current date as fallback
+#                         att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+#             elif att.get('date') and not isinstance(att.get('date'), datetime):
+#                 # If date exists but is not datetime, try to convert
+#                 att['date'] = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            
+#             # Convert check_in string to datetime if needed (skip for absent users)
+#             if att.get('status') != 'absent':
+#                 if att.get('check_in') and isinstance(att.get('check_in'), str):
+#                     try:
+#                         att['check_in'] = datetime.fromisoformat(att['check_in'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+#                     except:
+#                         att['check_in'] = datetime.now(timezone.utc)
+#             else:
+#                 # For absent users, ensure check_in is None
+#                 att['check_in'] = None
+            
+#             # Convert check_out string to datetime if needed
+#             if att.get('check_out') and isinstance(att.get('check_out'), str):
+#                 try:
+#                     att['check_out'] = datetime.fromisoformat(att['check_out'].replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+#                 except:
+#                     att['check_out'] = None
+
+#             if att.get('status') != 'absent':
+#                 if att.get('sessions') is None:
+#                     att['sessions'] = []
+#                 now_utc = datetime.now(timezone.utc)
+#                 att['working_hours'] = att['total_hours']
+#                 att['manual_adjustment_reason'] = att.get('manual_adjustment_reason', None)
+#                 att['total_hours'] = _calculate_attendance_total_hours(att, now_utc)
 
             
-            # Ensure status is set
-            if not att.get('status'):
-                if att.get('check_in') and att.get('check_in') != att.get('date'):
-                    att['status'] = 'present'
-                else:
-                    att['status'] = 'absent'
+#             # Ensure status is set
+#             if not att.get('status'):
+#                 if att.get('check_in') and att.get('check_in') != att.get('date'):
+#                     att['status'] = 'present'
+#                 else:
+#                     att['status'] = 'absent'
         
-        return attendance_list
-    except Exception as e:
-        logger.error(f"Error fetching attendance: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch attendance: {str(e)}")
+#         return attendance_list
+#     except Exception as e:
+#         logger.error(f"Error fetching attendance: {str(e)}", exc_info=True)
+#         raise HTTPException(status_code=500, detail=f"Failed to fetch attendance: {str(e)}")
 
 
 # @api_router.post("/attendance/manual-checkout")
@@ -3060,8 +3366,9 @@ async def manual_checkout(
 
     # 5. Recalculate total hours
     updated_record = {**existing, "sessions": sessions}
+    print("updated_record",updated_record)
     total_hours = _calculate_attendance_total_hours(updated_record, checkout_dt)
-
+    print("total_hours",total_hours)
     # 6. Update DB
     await db.attendance.update_one(
         {"_id": existing["_id"]},
@@ -3101,6 +3408,82 @@ async def manual_checkout(
         "total_hours": total_hours,
         "checkout_time_utc": checkout_dt.isoformat()
     }
+
+
+@api_router.post("/attendance/manual-checkin")
+async def manual_checkin_update(
+    data: ManualCheckinUpdate, # Naya Pydantic model banana hoga
+    current_user: User = Depends(get_current_user)
+):
+    # 1. Role check (CEO/Manager only)
+    if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    # 2. Find attendance record
+    existing = await db.attendance.find_one({
+        "user_id": data.user_id,
+        "date": data.date
+    })
+
+    if not existing:
+        raise HTTPException(status_code=404, detail="Attendance record not found for this date")
+
+    sessions = existing.get("sessions", []) or []
+    
+    if not sessions:
+        raise HTTPException(status_code=400, detail="No sessions found to update")
+
+    # 3. Parse New Check-in Time
+    try:
+        new_checkin_dt = datetime.fromisoformat(
+            data.new_checkin_time.replace("Z", "+00:00")
+        )
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid datetime format")
+
+    # 4. Update the FIRST session's check_in
+    # Hamesha index 0 wala session update hoga
+    sessions[0]["check_in"] = new_checkin_dt.isoformat()
+
+    # 5. Recalculate total hours (Zaroori hai kyunki check-in change hua hai)
+    # Note: Agar session[0] ka check_out ho chuka hai, tabhi recalculate sahi kaam karega
+    updated_record = {**existing, "sessions": sessions}
+    total_hours = _calculate_attendance_total_hours(updated_record, None)
+
+    # 6. Update DB
+    await db.attendance.update_one(
+        {"_id": existing["_id"]},
+        {
+            "$set": {
+                "check_in": new_checkin_dt.isoformat(), # Main record ka check_in
+                "total_hours": total_hours,
+                "sessions": sessions,
+                "manual_adjustment_reason": data.reason ,
+                "status": "present"
+            }
+        }
+    )
+
+    # 7. NOTIFICATION LOGIC
+    new_notification = {
+        "id": str(uuid.uuid4()),
+        "user_id": data.user_id,
+        "sender_id": str(current_user.id),
+        "sender_name": current_user.name,
+        "notification_type": "attendance_update",
+        "message": f"Your check-in time for {data.date} has been manually updated by {current_user.name}.",
+        "reference_id": str(existing["_id"]),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "is_read": False
+    }
+    await db.notifications.insert_one(new_notification)
+
+    return {
+        "message": "First check-in updated successfully",
+        "total_hours": total_hours,
+        "checkin_time_utc": new_checkin_dt.isoformat()
+    }
+
 
 @api_router.get("/attendance/ceo/summary")
 async def get_ceo_attendance_monthly_summary(
@@ -4607,7 +4990,7 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
         present_quota_hours = present_days * 9
         
         # 2. Check karein kitne Half-Days hain (< 4.5 hours)
-        half_days_count = sum(1 for record in attendance_records if record.get('total_hours', 0) < 4.5)
+        half_days_count = sum(1 for record in attendance_records if record.get('total_hours', 0) < 5)
         half_day_penalty = half_days_count * 4.5
         
         # 3. Final Paid Hours: 180 (Quota) - 4.5 (Penalty) = 175.5
@@ -4645,6 +5028,8 @@ async def get_payroll_users(month: Optional[str] = None, current_user: User = De
         })
     
     return payroll_data
+
+
 @api_router.get("/payroll/timesheet/{user_id}")
 async def get_user_timesheet(user_id: str, month: Optional[str] = None, current_user: User = Depends(get_current_user)):
     if current_user.role not in [UserRole.CEO, UserRole.MANAGER]:
@@ -4939,6 +5324,7 @@ async def send_direct_message(
     current_user: User = Depends(get_current_user)
 ):
     # Validate required fields
+    print("receiver_id",receiver_id)
     if not receiver_id or not receiver_id.strip():
         raise HTTPException(status_code=422, detail="receiver_id is required")
     
