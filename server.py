@@ -701,6 +701,10 @@ class UserLogin(BaseModel):
     email: EmailStr
     password: str
 
+class ChangePasswordRequest(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str
+
 class Token(BaseModel):
     access_token: str
     token_type: str
@@ -1147,8 +1151,8 @@ async def init_ceo_user():
 async def login(credentials: UserLogin):
     user_doc = await db.users.find_one({"email": credentials.email}, {"_id": 0})
     # # # print("user doc",user_doc)
-    # if not user_doc or not verify_password(credentials.password, user_doc['password']):
-    #     raise HTTPException(status_code=401, detail="Incorrect email or password")
+    if not user_doc or not verify_password(credentials.password, user_doc['password']):
+        raise HTTPException(status_code=401, detail="Incorrect email or password")
     
     if not user_doc.get('is_active', True):
         raise HTTPException(status_code=401, detail="User account is disabled")
@@ -1183,6 +1187,22 @@ async def update_my_profile(updates: dict, current_user: User = Depends(get_curr
     if isinstance(user_doc.get('created_at'), str):
         user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
     return User(**user_doc)
+
+@api_router.put("/users/me/password")
+async def change_my_password(
+    data: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user)
+):
+    if not data.new_password or len(data.new_password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters long")
+    
+    user_doc = await db.users.find_one({"id": current_user.id})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    new_hash = get_password_hash(data.new_password)
+    await db.users.update_one({"id": current_user.id}, {"$set": {"password": new_hash}})
+    return {"message": "Password changed successfully"}
 
 @api_router.post("/users/me/profile-photo", response_model=User)
 async def upload_my_profile_photo(
@@ -5396,27 +5416,28 @@ async def send_direct_message(
     doc['timestamp'] = doc['timestamp'].isoformat()
     await db.direct_messages.insert_one(doc)
     
-    # Create notification for receiver
-    notification = Notification(
-        user_id=receiver_id,
-        sender_id=current_user.id,
-        sender_name=current_user.name,
-        notification_type="dm",
-        message=f"New message from {current_user.name}",
-        reference_id=dm.id
-    )
-    notif_doc = notification.model_dump()
-    notif_doc['created_at'] = notif_doc['created_at'].isoformat()
-    await db.notifications.insert_one(notif_doc)
-    
-    # Send WebSocket notification (clean data to avoid ObjectId serialization error)
-    notif_doc_for_ws = clean_for_websocket(notif_doc)
-    
-    print(f"📤 Sending notification to {receiver_id}")
-    await manager.send_personal_message({
-        "type": "notification",
-        "data": notif_doc_for_ws
-    }, receiver_id)
+    # Create notification for receiver (only if messaging someone else)
+    if receiver_id != current_user.id:
+        notification = Notification(
+            user_id=receiver_id,
+            sender_id=current_user.id,
+            sender_name=current_user.name,
+            notification_type="dm",
+            message=f"New message from {current_user.name}",
+            reference_id=dm.id
+        )
+        notif_doc = notification.model_dump()
+        notif_doc['created_at'] = notif_doc['created_at'].isoformat()
+        await db.notifications.insert_one(notif_doc)
+        
+        # Send WebSocket notification (clean data to avoid ObjectId serialization error)
+        notif_doc_for_ws = clean_for_websocket(notif_doc)
+        
+        print(f"📤 Sending notification to {receiver_id}")
+        await manager.send_personal_message({
+            "type": "notification",
+            "data": notif_doc_for_ws
+        }, receiver_id)
     
     # Send WebSocket message for real-time chat update (clean data)
     dm_for_ws = clean_for_websocket(doc)
@@ -5427,12 +5448,13 @@ async def send_direct_message(
         "message": dm_for_ws
     }, receiver_id)
     
-    # Also send to sender for their own message to appear
-    print(f"📤 Sending dm_message to sender: {current_user.id}")
-    await manager.send_personal_message({
-        "type": "dm_message",
-        "message": dm_for_ws
-    }, current_user.id)
+    # Also send to sender for their own message to appear (if different from receiver)
+    if receiver_id != current_user.id:
+        print(f"📤 Sending dm_message to sender: {current_user.id}")
+        await manager.send_personal_message({
+            "type": "dm_message",
+            "message": dm_for_ws
+        }, current_user.id)
     
     return dm
 
