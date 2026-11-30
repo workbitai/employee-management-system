@@ -36,17 +36,17 @@ const CalendarView = () => {
   const fetchCalendarData = async () => {
     try {
       setLoading(true);
-      
+
       // Get events for current month
       const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
       const lastDay = new Date(year, month, 0).getDate();
       const endDate = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
-      
+
       const [eventsRes, workingDaysRes] = await Promise.all([
         api.get(`/api/calendar/events`, { params: { start_date: startDate, end_date: endDate } }),
         api.get(`/api/calendar/working-days/${year}/${month}`)
       ]);
-      
+
       setEvents(eventsRes.data);
       setWorkingDaysData(workingDaysRes.data);
     } catch (error) {
@@ -59,7 +59,7 @@ const CalendarView = () => {
 
   const handleSubmitEvent = async (e) => {
     e.preventDefault();
-    
+
     try {
       if (editingEvent) {
         await api.put(`/api/calendar/events/${editingEvent.id}`, eventForm);
@@ -68,7 +68,7 @@ const CalendarView = () => {
         await api.post(`/api/calendar/events`, eventForm);
         toast.success('Event created successfully');
       }
-      
+
       setShowEventDialog(false);
       setEditingEvent(null);
       setEventForm({ title: '', description: '', date: '', event_type: 'holiday' });
@@ -80,7 +80,7 @@ const CalendarView = () => {
 
   const handleDeleteEvent = async (eventId) => {
     if (!window.confirm('Are you sure you want to delete this event?')) return;
-    
+
     try {
       await api.delete(`/api/calendar/events/${eventId}`);
       toast.success('Event deleted successfully');
@@ -89,7 +89,23 @@ const CalendarView = () => {
       toast.error('Failed to delete event');
     }
   };
+  // Date ko "YYYY-MM" format mein convert karne ke liye helper
+  const getYearMonthString = (date) => {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  };
 
+  // Input change handle karne ke liye
+  const handleMonthChange = (e) => {
+    const [newYear, newMonth] = e.target.value.split('-');
+    // Nayi date set karein (Month 0-indexed hota hai isliye -1)
+    const newDate = new Date(parseInt(newYear), parseInt(newMonth) - 1, 1);
+    setCurrentDate(newDate);
+  };
+
+  // Max date setup (Current month se aage na ja sake)
+  const maxMonth = getYearMonthString(new Date());
   const handleEditEvent = (event) => {
     setEditingEvent(event);
     setEventForm({
@@ -114,19 +130,19 @@ const CalendarView = () => {
     const lastDay = new Date(year, month, 0);
     const daysInMonth = lastDay.getDate();
     const startingDayOfWeek = firstDay.getDay();
-    
+
     const days = [];
-    
+
     // Add empty cells for days before month starts
     for (let i = 0; i < startingDayOfWeek; i++) {
       days.push(null);
     }
-    
+
     // Add days of month
     for (let day = 1; day <= daysInMonth; day++) {
       days.push(day);
     }
-    
+
     return days;
   };
 
@@ -168,20 +184,39 @@ const CalendarView = () => {
   const days = getDaysInMonth();
 
   return (
-    <div className="space-y-6" data-testid="calendar-view">
+    <div className="space-y-3" data-testid="calendar-view">
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-        <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100" style={{ fontFamily: 'Space Grotesk' }}>
-          Calendar
-        </h2>
+          <h4 className="text-xl font-bold text-slate-900 dark:text-slate-100" style={{ fontFamily: 'Space Grotesk' }}>
+            Calendar
+          </h4>
           {workingDaysData && (
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
               {workingDaysData.working_days} working days in {new Date(year, month - 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
             </p>
           )}
         </div>
-        
+        {/* <div>
+   <input
+                    type="month"
+                    // value={selectedMonth}
+                    // onChange={(e) => setSelectedMonth(e.target.value)}
+                    // max={getServerDate().slice(0, 7)}
+                    className="px-3 py-1 border text-xs border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+</div> */}
+        <div>
+          <input
+            type="month"
+            // Value ko hamesha "YYYY-MM" format mein dikhayenge
+            value={getYearMonthString(currentDate)}
+            onChange={handleMonthChange}
+            // Future months select karne se rokne ke liye (Optional)
+            max={maxMonth}
+            className="px-3 py-1 border text-xs border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-primary/50"
+          />
+        </div>
         {(user?.role === 'ceo' || user?.role === 'manager') && (
           <Dialog open={showEventDialog} onOpenChange={(open) => {
             setShowEventDialog(open);
@@ -261,20 +296,20 @@ const CalendarView = () => {
       </div>
 
       {/* Month Navigation */}
-      <div className="flex items-center justify-between bg-white dark:bg-slate-800 rounded-xl p-4 shadow-sm border border-slate-200 dark:border-slate-700">
+      {/* <div className="flex items-center justify-between bg-white dark:bg-slate-800 rounded-xl p-4 shadow-sm border border-slate-200 dark:border-slate-700">
         <Button variant="outline" onClick={handlePrevMonth} data-testid="prev-month">
           ← Previous
         </Button>
-        <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+        <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
           {new Date(year, month - 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
         </h3>
         <Button variant="outline" onClick={handleNextMonth} data-testid="next-month">
           Next →
         </Button>
-      </div>
+      </div> */}
 
       {/* Calendar Grid */}
-      <div className="bg-white dark:bg-slate-800 rounded-xl shadow-sm p-4 border border-slate-200 dark:border-slate-700">
+      <div className="bg-white dark:bg-slate-800  rounded-xl shadow-sm p-4 border border-slate-200 dark:border-slate-700">
         {/* Day Headers */}
         <div className="grid grid-cols-7 gap-2 mb-2">
           {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day) => (
@@ -285,10 +320,10 @@ const CalendarView = () => {
         </div>
 
         {/* Calendar Days */}
-        <div className="grid grid-cols-7 auto-rows-fr gap-2 h-[calc(100vh-360px)] min-h-[420px]">
+        <div className="grid grid-cols-7 auto-rows-fr gap-2 h-[calc(100vh-500px)] min-h-[420px]">
           {days.map((day, index) => {
             if (day === null) {
-              return <div key={`empty-${index}`} className="h-full min-h-[70px]" />;
+              return <div key={`empty-${index}`} className="h-full min-h-[50px]" />;
             }
 
             const event = getEventForDate(day);
@@ -297,17 +332,16 @@ const CalendarView = () => {
             return (
               <div
                 key={day}
-                className={`h-full min-h-[70px] border-2 rounded-lg p-2 ${
-                  isWeekendDay
-                    ? 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600'
-                    : event
+                className={`h-full min-h-[50px] border-2 rounded-lg p-2 ${isWeekendDay
+                  ? 'bg-slate-100 dark:bg-slate-700 border-slate-200 dark:border-slate-600'
+                  : event
                     ? getEventTypeColor(event.event_type)
                     : 'bg-white dark:bg-slate-900/50 border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-600'
-                } transition-colors relative`}
+                  } transition-colors relative`}
                 data-testid={`calendar-day-${day}`}
               >
                 <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{day}</div>
-                
+
                 {event && (
                   <div className="mt-1">
                     <div className="text-xs font-medium truncate" title={event.title}>

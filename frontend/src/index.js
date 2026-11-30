@@ -4,6 +4,7 @@ import "@/index.css";
 import App from "@/App";
 import ErrorBoundary from "@/components/ErrorBoundary";
 
+
 // Initialize theme from localStorage on app load
 const savedTheme = localStorage.getItem('theme') || 'light';
 if (savedTheme === 'dark') {
@@ -66,10 +67,11 @@ window.addEventListener('unhandledrejection', (event) => {
 }, true);
 
 const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(
+
+  root.render(
   <React.StrictMode>
-    <ErrorBoundary>
+   
       <App />
-    </ErrorBoundary>
+   
   </React.StrictMode>,
 );

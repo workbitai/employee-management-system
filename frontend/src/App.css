@@ -11,6 +11,7 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background: #f8fafc;
+  font-size: 14px;
 }
 
 h1, h2, h3, h4, h5, h6 {
@@ -23,24 +24,30 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 /* Custom scrollbar */
+/* Chrome, Edge, Safari */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px; /* 👈 thin scrollbar */
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #f1f5f9;
+  background: transparent; /* optional */
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 4px;
+  background-color: #303844; /* 👈 tumhara color */
+  border-radius: 10px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background-color: #334155; /* thoda dark hover */
 }
 
+/* Firefox */
+* {
+  scrollbar-width: thin; /* thin */
+  scrollbar-color: #334155 transparent;
+}
 /* Animations */
 @keyframes slideIn {
   from {

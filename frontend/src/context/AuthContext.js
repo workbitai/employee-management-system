@@ -15,17 +15,18 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(localStorage.getItem('token'));
   const [loading, setLoading] = useState(true);
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
 
   useEffect(() => {
-    if (token && isInitialLoad) {
-      api.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+    const savedToken = localStorage.getItem('token');
+    if (savedToken) {
+      // Always set the header from localStorage on mount (handles hard refresh)
+      api.defaults.headers.common['Authorization'] = `Bearer ${savedToken}`;
+      setToken(savedToken);
       fetchUser();
-    } else if (!token) {
+    } else {
       setLoading(false);
     }
-    setIsInitialLoad(false);
-  }, [token, isInitialLoad]);
+  }, []); // Only run on mount
 
   const fetchUser = async () => {
     try {
@@ -33,14 +34,11 @@ export const AuthProvider = ({ children }) => {
       setUser(response.data);
     } catch (error) {
       console.error('Failed to fetch user:', error);
-      // Only logout if it's an authentication error (401), not network errors
       if (error.response?.status === 401) {
-        // Token expired or invalid - logout
         logout();
       } else {
-        // For other errors (network, 500, etc.), keep user logged in and retry later
+        // Network error or server error - keep session active
         console.warn('Non-auth error fetching user, keeping session active');
-        setLoading(false);
       }
     } finally {
       setLoading(false);
@@ -51,7 +49,6 @@ export const AuthProvider = ({ children }) => {
     await fetchUser();
   };
 
-  // Use the named login from api.js
   const login = async (email, password) => {
     const data = await loginApi(email, password);
     const { access_token, user: userData } = data;
@@ -65,6 +62,7 @@ export const AuthProvider = ({ children }) => {
 
   const logout = () => {
     localStorage.removeItem('token');
+    localStorage.removeItem('user');
     setToken(null);
     setUser(null);
     delete api.defaults.headers.common['Authorization'];

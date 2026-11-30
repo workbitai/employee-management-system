@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useEffect, useState, useRef } from 'react';
 import { useAuth } from './AuthContext';
 
+import api from '../api';
+
 const WebSocketContext = createContext();
 
 export const useWebSocket = () => {
@@ -36,8 +38,8 @@ export const WebSocketProvider = ({ children }) => {
   const connectWebSocket = () => {
     if (!user) return;
 
-    // Always use env backend URL for websocket base
-    const backendUrl = process.env.REACT_APP_BACKEND_URL;
+    // Use active API base URL or env variable or localhost fallback
+    const backendUrl = api.defaults.baseURL || process.env.REACT_APP_BACKEND_URL || "http://localhost:8000";
     const wsProtocol = backendUrl.startsWith("https") ? "wss:" : "ws:";
     const wsUrl = backendUrl.replace(/^https?:/, wsProtocol) + "/ws/" + user.id;
 

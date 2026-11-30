@@ -4,7 +4,8 @@ import { useAuth } from '@/context/AuthContext';
 import api from '../api';
 import {
   LayoutDashboard, Users, FolderKanban, Timer, FileText,
-  Calendar, MessageSquare, Bug, DollarSign, Mail, LogOut, ChevronRight, Menu, X, CalendarDays, Clock, Activity, HardDrive
+  Calendar, MessageSquare, Bug, DollarSign, Mail, LogOut, ChevronRight, Menu, X, CalendarDays, Clock, Activity, HardDrive,
+  Key, Lock, Eye, EyeOff
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -40,10 +41,20 @@ const Dashboard = () => {
   const [profileFile, setProfileFile] = useState(null);
   const [profilePreviewUrl, setProfilePreviewUrl] = useState(null);
   const [savingProfile, setSavingProfile] = useState(false);
+  
+  // Change Password state
+  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
 
+  const [pendingCheckout, setPendingCheckout] = useState(null); // Pending data store karne ke liye
+  const [checkoutDialogOpen, setCheckoutDialogOpen] = useState(false); // Modal control ke liye
   const isCEOOrManager = ['ceo', 'manager'].includes(user?.role);
-  const restrictedNavPaths = useState(() => new Set(['/calendar', '/bugs', '/attendance', '/dm']))[0];
-  const ceoManagerHiddenPaths = useState(() => new Set(['/reports', '/timer-summary', '/projects', '/estimation-requests']))[0];
+  const restrictedNavPaths = useState(() => new Set(['/calendar', '/bugs', '/attendance', '/dm', "/tasks", "/projects"]))[0];
+  const ceoManagerHiddenPaths = useState(() => new Set(['/reports', '/timer-summary', '/estimation-requests']))[0];
 
   const menuItems = [
     { path: '/', icon: LayoutDashboard, label: 'Dashboard', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
@@ -56,10 +67,11 @@ const Dashboard = () => {
     { path: '/estimation-requests', icon: Clock, label: 'Hour Requests', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer'] },
     { path: '/projects', icon: FolderKanban, label: 'Projects', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/bugs', icon: Bug, label: 'Bug Reports', roles: ['ceo', 'manager', 'developer', 'designer', 'qa_tester'] },
-    { path: '/tasks', icon: Timer, label: 'My Tasks', roles: ['developer', 'designer', 'team_lead'] },
+    { path: '/tasks', icon: Timer, label: 'Tasks', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/timer-summary', icon: Clock, label: 'Timer Summary', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
     { path: '/reports', icon: FileText, label: 'Daily Reports', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer'] },
     { path: '/attendance', icon: Calendar, label: 'Attendance', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
+
     { path: '/dm', icon: Mail, label: 'Messages', roles: ['ceo', 'manager', 'team_lead', 'developer', 'designer', 'qa_tester'] },
   ];
 
@@ -127,7 +139,43 @@ const Dashboard = () => {
     setNickname(user?.nickname || '');
     setProfileFile(null);
     setProfilePreviewUrl(null);
+    setShowChangePassword(false);
+    setNewPassword('');
+    setConfirmPassword('');
+    setShowNewPassword(false);
+    setShowConfirmPassword(false);
   }, [profileDialogOpen, user]);
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    if (!newPassword) {
+      toast.error('Please enter a new password');
+      return;
+    }
+    if (newPassword.length < 6) {
+      toast.error('New password must be at least 6 characters long');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast.error('New passwords do not match');
+      return;
+    }
+
+    setChangingPassword(true);
+    try {
+      await api.put('/api/users/me/password', {
+        new_password: newPassword,
+      });
+      toast.success('Password changed successfully!');
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowChangePassword(false);
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to change password');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
 
   const getProfilePhotoUrl = (filename) => {
     if (!filename) return null;
@@ -140,7 +188,48 @@ const Dashboard = () => {
   const handleOpenProfileDialog = () => {
     setProfileDialogOpen(true);
   };
+  // 1. Pending checkout check karne ka function
+  const checkPendingCheckout = async () => {
+    // 1. Sirf Date nikalna (Time nahi)
+    const today = new Date().toISOString().split('T')[0]; // Format: 2026-03-14
 
+    // 2. Check karna ki kya aaj ki date ke liye popup dikh chuka hai?
+    if (localStorage.getItem(`checkout_alert_${today}`) === 'true') {
+      return; // Aaj ke liye dikh chuka hai, kuch mat karo
+    }
+
+    try {
+      const response = await api.get('/api/attendance/check-pending-checkout');
+      if (response.data.has_pending) {
+        setPendingCheckout(response.data);
+        setCheckoutDialogOpen(true);
+
+        // 3. Aaj ki date ke naam se key save kar do
+        localStorage.setItem(`checkout_alert_${today}`, 'true');
+      }
+    } catch (error) {
+      console.error('Error checking pending checkout:', error);
+    }
+  };
+  const formatDate = (dateStr) => {
+    if (!dateStr) return "";
+    const [year, month, day] = dateStr.split("-");
+    return `${day}-${month}-${year}`; // DD-MM-YYYY format
+  };
+
+  // 2. Sirf ek baar (on mount) run hoga
+  useEffect(() => {
+    const today = new Date().toISOString().split('T')[0];
+
+    // LocalStorage se purani sari keys hata do
+    Object.keys(localStorage).forEach(key => {
+      if (key.startsWith('checkout_alert_') && key !== `checkout_alert_${today}`) {
+        localStorage.removeItem(key);
+      }
+    });
+
+    if (user) checkPendingCheckout();
+  }, [user]);
   const handleProfilePhotoChange = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -180,22 +269,31 @@ const Dashboard = () => {
 
       {/* Floating Sidebar */}
       <aside
-        className={`${sidebarOpen ? 'w-72 translate-x-0' : 'w-0 -translate-x-full opacity-0'
+        className={`${sidebarOpen ? 'w-72 translate-x-0' : 'w-20  opacity-1'
           } transition-all duration-500 ease-in-out flex flex-col fixed md:relative z-30 h-full`}
       >
         <div className="h-full flex flex-col bg-card/50 backdrop-blur-xl border-r border-border shadow-2xl relative overflow-hidden">
 
           {/* Logo Area */}
-          <div className="p-6 relative">
+          <div className={`relative ${sidebarOpen ? "py-6 px-6" : "py-6 px-4"}`}>
             <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-primary to-transparent opacity-50"></div>
             <div className="flex items-center gap-3">
-              <div className="bg-primary/10 p-2 rounded-xl border border-primary/20 shadow-inner">
-                <img src={`${process.env.PUBLIC_URL}/assets/bitai-logo.png`} alt="BitAI" className="h-8 w-auto object-contain" />
+              <div className={`bg-primary/10 transition-all duration-300 border border-primary/20 shadow-inner rounded-xl ${sidebarOpen ? "p-2" : "p-1"}`}>
+                <img
+                  src={`${process.env.PUBLIC_URL}/assets/bitai-logo.png`}
+                  alt="BitAI"
+                  className="h-8 w-auto object-contain mx-auto"
+                />
               </div>
-              <div>
-                <h2 className="font-display font-bold text-lg tracking-tight">BitAI Infotech</h2>
-                <p className="text-[10px] text-muted-foreground uppercase tracking-widest font-semibold">Workspace</p>
-              </div>
+              {sidebarOpen && (
+                <div>
+                  <h2 className="font-display font-bold text-lg tracking-tight">BitAI Infotech</h2>
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-widest font-semibold">Workspace</p>
+                </div>
+              )
+
+              }
+
             </div>
           </div>
 
@@ -219,8 +317,8 @@ const Dashboard = () => {
                   data-testid={`nav-${item.label.toLowerCase().replace(' ', '-')}`}
                 >
                   <Icon className={`h-5 w-5 transition-transform duration-300 ${isActive ? 'scale-110' : 'group-hover:scale-110'}`} />
-                  <span className="font-medium tracking-wide text-sm">{item.label}</span>
-                  {isActive && (
+                  {sidebarOpen && (<span className="font-medium tracking-wide text-sm">{item.label}</span>)}
+                  {isActive && sidebarOpen && (
                     <div className="absolute right-3 w-1.5 h-1.5 rounded-full bg-white animate-pulse shadow-[0_0_8px_rgba(255,255,255,0.8)]" />
                   )}
                 </button>
@@ -247,13 +345,14 @@ const Dashboard = () => {
                   user?.name?.charAt(0).toUpperCase()
                 )}
               </div>
-              <div className="flex-1 min-w-0">
+              {sidebarOpen && (<div className="flex-1 min-w-0">
                 <p className="font-semibold text-sm truncate">{displayName}</p>
                 {user?.nickname?.trim() && (
                   <p className="text-[11px] text-muted-foreground truncate">{user?.name}</p>
                 )}
                 <p className="text-xs text-muted-foreground capitalize truncate">{user?.role?.replace('_', ' ')}</p>
-              </div>
+              </div>)}
+
             </button>
             <Button
               onClick={handleLogout}
@@ -261,22 +360,25 @@ const Dashboard = () => {
               className="w-full justify-start text-destructive hover:text-destructive hover:bg-destructive/10 border-destructive/20 hover:border-destructive/30"
               data-testid="logout-button"
             >
-              <LogOut className="h-4 w-4 mr-2" />
-              <span>Sign Out</span>
+              <LogOut className="h-4 w-4 mr-2 font-bolder" />
+              {sidebarOpen && (<span className='font-bolder'>Sign Out</span>)}
             </Button>
           </div>
         </div>
       </aside>
 
       <Dialog open={profileDialogOpen} onOpenChange={setProfileDialogOpen}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="sm:max-w-lg max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Edit Profile</DialogTitle>
+            <DialogTitle className="flex items-center gap-2 text-lg font-bold">
+              Profile Settings
+            </DialogTitle>
           </DialogHeader>
 
-          <div className="space-y-4">
-            <div className="flex items-center gap-4">
-              <div className="w-16 h-16 rounded-full bg-muted flex items-center justify-center overflow-hidden border border-border">
+          <div className="space-y-6 py-2">
+            {/* Profile Info & Avatar */}
+            <div className="flex items-center gap-4 p-3 bg-muted/30 rounded-xl border border-border/60">
+              <div className="w-16 h-16 rounded-full bg-gradient-to-br from-primary to-violet-600 flex items-center justify-center overflow-hidden border-2 border-primary/20 shrink-0 shadow-sm">
                 {profilePreviewUrl ? (
                   <img src={profilePreviewUrl} alt="Preview" className="w-full h-full object-cover" />
                 ) : user?.profile_photo ? (
@@ -286,35 +388,122 @@ const Dashboard = () => {
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  <span className="text-xl font-bold">{user?.name?.charAt(0).toUpperCase()}</span>
+                  <span className="text-xl font-bold text-white">{user?.name?.charAt(0).toUpperCase()}</span>
                 )}
               </div>
-              <div className="flex-1">
-                <div className="text-sm font-semibold">{user?.name}</div>
-                <div className="text-xs text-muted-foreground capitalize">{user?.role?.replace('_', ' ')}</div>
+              <div className="flex-1 min-w-0">
+                <div className="text-base font-semibold truncate">{user?.name}</div>
+                <div className="text-xs text-muted-foreground capitalize font-medium">{user?.role?.replace('_', ' ')}</div>
                 <div className="mt-2">
-                  <Input type="file" accept="image/*" onChange={handleProfilePhotoChange} />
+                  <Input 
+                    type="file" 
+                    accept="image/*" 
+                    onChange={handleProfilePhotoChange}
+                    className="text-xs cursor-pointer file:cursor-pointer file:text-xs"
+                  />
                 </div>
               </div>
             </div>
 
+            {/* Edit Nickname Section */}
             <div className="space-y-2">
-              <div className="text-sm font-medium">Nickname</div>
+              <label className="text-sm font-medium text-foreground">Nickname</label>
               <Input
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
                 placeholder="Enter nickname"
               />
-              <div className="text-xs text-muted-foreground">Role cannot be changed.</div>
+              <p className="text-xs text-muted-foreground">This name will be visible to other team members.</p>
             </div>
 
-            <div className="flex justify-end gap-2">
+            <div className="flex justify-end gap-2 pt-1 border-b border-border/50 pb-4">
               <Button variant="outline" onClick={() => setProfileDialogOpen(false)} disabled={savingProfile}>
                 Cancel
               </Button>
               <Button onClick={handleSaveProfile} disabled={savingProfile}>
-                {savingProfile ? 'Saving...' : 'Save'}
+                {savingProfile ? 'Saving...' : 'Save Profile'}
               </Button>
+            </div>
+
+            {/* Change Password Collapsible Section */}
+            <div className="space-y-3 pt-1">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Key className="h-4 w-4 text-primary" />
+                  <span className="text-sm font-semibold text-foreground">Security</span>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowChangePassword(!showChangePassword)}
+                  className="text-xs text-primary hover:text-primary/80 font-medium"
+                >
+                  {showChangePassword ? 'Cancel Change Password' : 'Change Password'}
+                </Button>
+              </div>
+
+              {showChangePassword && (
+                <form onSubmit={handleChangePassword} className="space-y-3.5 p-4 bg-muted/40 rounded-xl border border-border animate-in fade-in slide-in-from-top-2 duration-200">
+                  <p className="text-xs text-muted-foreground font-medium mb-1">Update your account password</p>
+                  
+                  {/* New Password */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-foreground">New Password *</label>
+                    <div className="relative">
+                      <Input
+                        type={showNewPassword ? 'text' : 'password'}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="Enter new password (min 6 chars)"
+                        className="pr-10"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPassword(!showNewPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      >
+                        {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Confirm New Password */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-foreground">Confirm New Password *</label>
+                    <div className="relative">
+                      <Input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Re-enter new password"
+                        className="pr-10"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      >
+                        {showConfirmPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end pt-2">
+                    <Button
+                      type="submit"
+                      disabled={changingPassword}
+                      className="w-full sm:w-auto"
+                      size="sm"
+                    >
+                      <Lock className="h-3.5 w-3.5 mr-1.5" />
+                      {changingPassword ? 'Updating Password...' : 'Update Password'}
+                    </Button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         </DialogContent>
@@ -335,7 +524,7 @@ const Dashboard = () => {
             </button>
 
             <div className="flex flex-col">
-              <h1 className="text-2xl font-display font-bold text-foreground tracking-tight">
+              <h1 className="text-xl font-display font-bold text-foreground tracking-tight">
                 {filteredMenuItems.find(item => item.path === location.pathname)?.label || 'Dashboard'}
               </h1>
               <p className="text-xs text-muted-foreground hidden md:block">
@@ -346,11 +535,11 @@ const Dashboard = () => {
 
           <div className="flex items-center gap-4">
             {/* Global Timer */}
-            {isCEOOrManager && (
+            {/* {isCEOOrManager && (
               <div className="hidden md:block">
                 <GlobalTimer activeTimer={activeTimer} onTimerUpdate={fetchActiveTimer} />
               </div>
-            )}
+            )} */}
 
             <div className="flex items-center gap-2 p-1 bg-muted/50 rounded-full border border-border/50 backdrop-blur-sm">
               <ThemeToggle />
@@ -383,6 +572,50 @@ const Dashboard = () => {
           </div>
         </main>
       </div>
+      {/* Pending Checkout Alert Modal */}
+      <Dialog open={checkoutDialogOpen} onOpenChange={setCheckoutDialogOpen}>
+        <DialogContent className="sm:max-w-md border-t-4 border-t-yellow-500">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-yellow-600">
+              <Clock className="h-5 w-5" />
+              Missing Checkout Found
+            </DialogTitle>
+          </DialogHeader>
+
+          <div className="py-4 space-y-3">
+            <p className="text-sm text-muted-foreground leading-relaxed">
+              It looks like you forgot to check out on <strong>{formatDate(pendingCheckout?.date)}</strong>.
+              Please contact your <strong>Admin or Manager</strong> to manually update your checkout time.
+            </p>
+
+            <div className="bg-muted/50 p-3 rounded-lg border border-border">
+              <div className="flex justify-between text-xs">
+                <span className="font-semibold text-foreground italic">Date: {formatDate(pendingCheckout?.date)}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-3">
+            <Button
+              variant="ghost"
+              onClick={() => setCheckoutDialogOpen(false)}
+            >
+              Dismiss
+            </Button>
+            <Button
+              variant="default"
+              className="bg-yellow-600 hover:bg-yellow-700 text-white"
+              onClick={() => {
+                setCheckoutDialogOpen(false);
+                // Manager ko message karne ke liye DM page par redirect
+                navigate(`/dm?user=${pendingCheckout?.admin_id}`);
+              }}
+            >
+              Contact Admin
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

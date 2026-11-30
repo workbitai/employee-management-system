@@ -58,19 +58,19 @@ const NotificationBell = () => {
       setUnreadCount(0); // fallback on error
     }
   }, []);
-
+  const params = new URLSearchParams();
   const handleNotificationClick = useCallback(async (notification) => {
     setOpen(false);
-    
+
     // Mark as read first (non-blocking)
     if (!notification.is_read) {
       handleMarkAsRead(notification.id).catch(err => console.error('Failed to mark as read:', err));
     }
-    
+
     // Navigation handling
     const notificationType = notification.notification_type;
     const referenceId = notification.reference_id;
-    
+
     switch (notificationType) {
       case 'estimation_request':
       case 'estimation_approved':
@@ -88,18 +88,28 @@ const NotificationBell = () => {
           navigate('/dm');
         }
         break;
+      // case 'group_message':
+      //   if (referenceId) {
+      //     navigate(`/chat?group=${referenceId}`);
+      //   } else {
+      //     navigate('/chat');
+      //   }
+      //   break;
+      // case 'stream_message':
+      //   if (referenceId) {
+      //     navigate(`/chat?stream=${referenceId}`);
+      //   } else {
+      //     navigate('/chat');
+      //   }
+      //   break;
       case 'group_message':
-        if (referenceId) {
-          navigate(`/chat?group=${referenceId}`);
-        } else {
-          navigate('/chat');
-        }
-        break;
       case 'stream_message':
         if (referenceId) {
-          navigate(`/chat?stream=${referenceId}`);
+          // Important: tab=groups add kar rahe hain taaki component groups tab pe switch kare
+          navigate(`/dm?group=${referenceId}&tab=groups`);
+          // Agar alag route chahiye to: navigate(`/chat?group=${referenceId}`);
         } else {
-          navigate('/chat');
+          navigate('/dm?tab=groups');
         }
         break;
       case 'bug_report':
@@ -124,6 +134,9 @@ const NotificationBell = () => {
       case 'attendance_reminder':
         navigate('/attendance');
         break;
+      case 'attendance_update':
+        navigate('/attendance');
+        break;
       default:
         console.log('Unknown notification type:', notificationType);
         break;
@@ -136,6 +149,14 @@ const NotificationBell = () => {
       fetchUnreadCount();
       // Request desktop notification permission on component mount
       requestNotificationPermission();
+
+      // Auto-poll notifications every 10 seconds to ensure prompt header updates
+      const interval = setInterval(() => {
+        fetchNotifications();
+        fetchUnreadCount();
+      }, 10000);
+
+      return () => clearInterval(interval);
     }
   }, [user, fetchNotifications, fetchUnreadCount]);
 
@@ -156,7 +177,7 @@ const NotificationBell = () => {
           return [notification, ...prev];
         });
         setUnreadCount((prev) => prev + 1);
-        
+
         // Show in-app toast notification
         toast.info(notification.message, {
           action: {
@@ -167,40 +188,91 @@ const NotificationBell = () => {
 
         // Show desktop notification (works even when tab is not focused)
         showDesktopNotification(notification);
-        
+
         fetchNotifications();
         fetchUnreadCount();
       }
     }
   }, [wsMessages, handleNotificationClick, fetchNotifications, fetchUnreadCount]);
 
+  // const showDesktopNotification = (notification) => {
+  //   console.log('🔔 showDesktopNotification called:', {
+  //     notification,
+  //     enabled: desktopNotificationsEnabled,
+  //     permission: Notification.permission
+  //   });
+
+  //   // Check if desktop notifications are enabled by user
+  //   if (!desktopNotificationsEnabled) {
+  //     console.log('❌ Desktop notifications disabled by user');
+  //     return;
+  //   }
+
+  //   // Check browser permission
+  //   if (Notification.permission !== 'granted') {
+  //     console.log('❌ Browser notification permission not granted:', Notification.permission);
+  //     return;
+  //   }
+
+  //   // Always show desktop notifications (even when tab is active for testing)
+  //   const shouldShow = true; // Always show for testing
+  //   console.log('📊 Should show notification:', shouldShow);
+
+  //   if (shouldShow) {
+  //     const notificationTitle = getNotificationTitle(notification.notification_type);
+  //     console.log('✅ Showing desktop notification:', notificationTitle);
+
+  //     try {
+  //       notificationService.showTypedNotification(
+  //         notification.notification_type,
+  //         notificationTitle,
+  //         notification.message,
+  //         {
+  //           requireInteraction: false,
+  //           timeout: 10000, // Auto-close after 10 seconds
+  //           onClick: (event) => {
+  //             // Focus window and navigate when notification is clicked
+  //             window.focus();
+  //             handleNotificationClick(notification);
+  //           },
+  //           data: {
+  //             notificationId: notification.id,
+  //             type: notification.notification_type,
+  //             referenceId: notification.reference_id
+  //           }
+  //         }
+  //       );
+  //     } catch (error) {
+  //       console.error('❌ Error showing desktop notification:', error);
+  //     }
+  //   }
+  // };
+
+
+
   const showDesktopNotification = (notification) => {
-    console.log('🔔 showDesktopNotification called:', { 
-      notification, 
+    console.log('🔔 showDesktopNotification called:', {
+      notification,
       enabled: desktopNotificationsEnabled,
-      permission: Notification.permission 
+      permission: Notification.permission
     });
 
-    // Check if desktop notifications are enabled by user
     if (!desktopNotificationsEnabled) {
       console.log('❌ Desktop notifications disabled by user');
       return;
     }
 
-    // Check browser permission
     if (Notification.permission !== 'granted') {
       console.log('❌ Browser notification permission not granted:', Notification.permission);
       return;
     }
 
-    // Always show desktop notifications (even when tab is active for testing)
-    const shouldShow = true; // Always show for testing
-    console.log('📊 Should show notification:', shouldShow);
+    const shouldShow = true;
 
     if (shouldShow) {
       const notificationTitle = getNotificationTitle(notification.notification_type);
       console.log('✅ Showing desktop notification:', notificationTitle);
-      
+
       try {
         notificationService.showTypedNotification(
           notification.notification_type,
@@ -208,10 +280,16 @@ const NotificationBell = () => {
           notification.message,
           {
             requireInteraction: false,
-            timeout: 10000, // Auto-close after 10 seconds
+            timeout: 10000, 
             onClick: (event) => {
-              // Focus window and navigate when notification is clicked
-              window.focus();
+              // 🎯 1. Electron को बोलेंगे कि ऐप को बैकग्राउंड से स्क्रीन के सामने लाए
+              if (window.electronAPI && window.electronAPI.focusApp) {
+                window.electronAPI.focusApp();
+              } else {
+                window.focus(); // वेब ब्राउज़र बैकअप के लिए
+              }
+
+              // 🎯 2. अब रिएक्ट राउटर का इस्तेमाल करके सही पेज पर रीडायरेक्ट करें
               handleNotificationClick(notification);
             },
             data: {
@@ -227,6 +305,10 @@ const NotificationBell = () => {
     }
   };
 
+
+
+
+  
   const toggleDesktopNotifications = async () => {
     if (!desktopNotificationsEnabled) {
       // Enabling - request permission
@@ -284,6 +366,8 @@ const NotificationBell = () => {
         return 'New Daily Report';
       case 'attendance_reminder':
         return 'Attendance Reminder';
+      case 'attendance_update':
+        return 'Attendance Reminder';
       default:
         return 'BitAI Notification';
     }
@@ -335,6 +419,8 @@ const NotificationBell = () => {
         return '✔️';
       case 'project_assigned':
         return '📁';
+      case 'attendance_update':
+        return '⏰';
       case 'report_submitted':
       case 'daily_report':
         return '📝';
@@ -403,9 +489,8 @@ const NotificationBell = () => {
                   onClick={() => {
                     handleNotificationClick(notif);
                   }}
-                  className={`w-full text-left p-3 rounded-lg hover:bg-slate-100 transition-colors mb-1 cursor-pointer ${
-                    !notif.is_read ? 'bg-blue-50 border-l-2 border-blue-600' : 'hover:bg-slate-50'
-                  }`}
+                  className={`w-full text-left p-3 rounded-lg hover:bg-slate-100 transition-colors mb-1 cursor-pointer ${!notif.is_read ? 'bg-blue-50 border-l-2 border-blue-600' : 'hover:bg-slate-50'
+                    }`}
                   data-testid={`notification-${notif.id}`}
                 >
                   <div className="flex items-start gap-3">

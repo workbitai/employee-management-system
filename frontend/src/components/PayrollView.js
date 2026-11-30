@@ -40,19 +40,19 @@ const PayrollView = () => {
     try {
       // Parse month to get year and month
       const [year, month] = selectedMonth.split('-').map(Number);
-      
+
       // Fetch working days data
       const workingDaysResponse = await api.get(`/api/calendar/working-days/${year}/${month}`);
       setWorkingDaysData(workingDaysResponse.data);
-      
+
       // Fetch payroll data
       const response = await api.get(`/api/payroll/users?month=${selectedMonth}`);
-      
+
       // Backend now returns total_hours and required_hours, use them directly
       const enhancedPayrollData = response.data.map(user => {
         // Use hourly_rate from backend if available, otherwise calculate
         const hourlyRate = user.hourly_rate || (user.salary && user.required_hours ? (user.salary / user.required_hours).toFixed(2) : 0);
-        
+
         return {
           ...user,
           calculated_hourly_rate: parseFloat(hourlyRate),
@@ -60,7 +60,7 @@ const PayrollView = () => {
           working_hours: user.required_hours || (workingDaysResponse.data.working_days * 9)
         };
       });
-      
+
       setPayrollData(enhancedPayrollData);
     } catch (error) {
       toast.error('Failed to fetch payroll data');
@@ -72,10 +72,10 @@ const PayrollView = () => {
   const fetchTimesheet = async (userId) => {
     try {
       const response = await api.get(`/api/payroll/timesheet/${userId}?month=${selectedMonth}`);
-      
+
       // Ensure response.data is an array
       const timesheetData = Array.isArray(response.data) ? response.data : [];
-      
+
       setTimesheet(timesheetData);
       setSelectedUser(payrollData.find(u => u.user_id === userId));
       setShowTimesheetDialog(true);
@@ -162,6 +162,7 @@ const PayrollView = () => {
             type="month"
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(e.target.value)}
+            onClick={(e) => e.target.showPicker()} // Ye line popup force karegi
             className="w-40"
             data-testid="month-selector"
           />
@@ -240,14 +241,13 @@ const PayrollView = () => {
                   <div>
                     <div className="font-medium text-slate-900 dark:text-slate-100">{user.user_name}</div>
                     <div className="text-sm text-slate-500 dark:text-slate-400">{user.email}</div>
-                    <span className={`inline-block mt-1 px-2 py-0.5 rounded-full text-xs font-medium ${
-                      user.role === 'manager' ? 'bg-purple-100 dark:bg-purple-900/30 text-purple-800 dark:text-purple-300' :
-                      user.role === 'team_lead' ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300' :
-                      user.role === 'developer' ? 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300' :
-                      user.role === 'designer' ? 'bg-pink-100 dark:bg-pink-900/30 text-pink-800 dark:text-pink-300' :
-                      user.role === 'qa_tester' ? 'bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-300' :
-                      'bg-slate-100 dark:bg-slate-700 text-slate-800 dark:text-slate-300'
-                    }`}>
+                    <span className={`inline-block mt-1 px-2 py-0.5 rounded-full text-xs font-medium ${user.role === 'manager' ? 'bg-purple-100 dark:bg-purple-900/30 text-purple-800 dark:text-purple-300' :
+                        user.role === 'team_lead' ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300' :
+                          user.role === 'developer' ? 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300' :
+                            user.role === 'designer' ? 'bg-pink-100 dark:bg-pink-900/30 text-pink-800 dark:text-pink-300' :
+                              user.role === 'qa_tester' ? 'bg-orange-100 dark:bg-orange-900/30 text-orange-800 dark:text-orange-300' :
+                                'bg-slate-100 dark:bg-slate-700 text-slate-800 dark:text-slate-300'
+                      }`}>
                       {user.role.replace('_', ' ').toUpperCase()}
                     </span>
                   </div>
@@ -334,7 +334,7 @@ const PayrollView = () => {
                         : (log.task_id ? `#${log.task_id}` : 'No Task Specified')}
                     </div>
                     <div className="text-sm text-slate-600 dark:text-slate-300 line-clamp-2" title={(log.task_description || log.description || '')}>
-                      Description: {(log.task_description || log.description) && (log.task_description || log.description).trim().length > 0 
+                      Description: {(log.task_description || log.description) && (log.task_description || log.description).trim().length > 0
                         ? (log.task_description || log.description)
                         : '—'}
                     </div>
@@ -351,11 +351,10 @@ const PayrollView = () => {
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className={`px-2 py-1 rounded text-xs font-medium ${
-                    log.status === 'running' 
+                  <span className={`px-2 py-1 rounded text-xs font-medium ${log.status === 'running'
                       ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300'
                       : 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'
-                  }`}>
+                    }`}>
                     {log.status === 'running' ? 'Running' : 'Completed'}
                   </span>
                 </div>

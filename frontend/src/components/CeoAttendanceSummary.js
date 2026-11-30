@@ -5,15 +5,106 @@ import { toast } from 'sonner';
 import { formatTimeHHMM } from '../utils/timeFormatter';
 import { toISTTimeString } from '../utils/timezone';
 import { useServerTime } from '../hooks/useServerTime';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { Pencil } from 'lucide-react';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Tabs, TabsList, TabsTrigger } from './ui/tabs';
+
 
 const CeoAttendanceSummary = () => {
   const { user } = useAuth();
   const { getServerDate } = useServerTime();
 
   const canViewSummary = user?.role === 'ceo' || user?.role === 'manager';
+  const [showAdjustmentDialog, setShowAdjustmentDialog] = useState(false);
+  const [selectedDate, setSelectedDate] = useState(null);
+  const [adjustmentHours, setAdjustmentHours] = useState("");
+  const [adjustmentReason, setAdjustmentReason] = useState("");
+  // Default value 'check-in' rakhein
+  const [adjustmentType, setAdjustmentType] = useState('check-in');
 
+
+  // Time state (12-hour format)
+  const [h, setH] = useState("08");
+  const [m, setM] = useState("00");
+  const [ampm, setAmPm] = useState("AM");
+  const openAdjustmentModal = (date, currentHours) => {
+    setSelectedDate(date);
+    setAdjustmentHours(currentHours || "");
+    setAdjustmentReason(""); // Naya adjustment reset
+    setShowAdjustmentDialog(true);
+  };
+
+  // const handleManualAdjustment = async () => {
+  //   try {
+  //     // 1. Hours (e.g., "15:30") ko date ke saath combine karke ISO string banayein
+  //     const [hours, minutes] = adjustmentHours.split(':');
+  //     const checkoutDate = new Date(selectedDate);
+  //     checkoutDate.setHours(parseInt(hours), parseInt(minutes), 0, 0);
+
+  //     // 2. API Call update karein
+  //     await api.put('/api/attendance/manual-checkout', {
+  //       user_id: selectedUserId,
+  //       date: selectedDate, // YYYY-MM-DD
+  //       new_checkout_time: checkoutDate.toISOString(), // ISO format bhejna zaroori hai
+  //       reason: adjustmentReason
+  //     });
+
+  //     toast.success("Checkout time updated successfully");
+  //     setShowAdjustmentDialog(false);
+
+  //     // 3. Table refresh karne ke liye fetchSummary call karein
+  //     fetchSummary();
+  //   } catch (e) {
+  //     toast.error(e.response?.data?.detail || "Failed to update checkout time");
+  //   }
+  // };
+  const handleManualAdjustment = async () => {
+    try {
+      let hours24 = parseInt(h);
+
+      if (ampm === 'PM' && hours24 < 12) hours24 += 12;
+      if (ampm === 'AM' && hours24 === 12) hours24 = 0;
+
+      // User selected IST time
+      const dateObj = new Date(
+        `${selectedDate}T${String(hours24).padStart(2, '0')}:${m}:00`
+      );
+
+      // Direct UTC ISO
+      const isoString = dateObj.toISOString();
+
+      if(adjustmentType == "check-in"){
+         await api.post('/api/attendance/manual-checkin', {
+        user_id: selectedUserId,
+        date: selectedDate,
+        new_checkin_time: isoString,
+        reason: adjustmentReason
+      });
+
+      }else{
+      await api.post('/api/attendance/manual-checkout', {
+        user_id: selectedUserId,
+        date: selectedDate,
+        new_checkout_time: isoString,
+        reason: adjustmentReason
+      });
+    }
+
+      toast.success("Checkout updated!");
+      setShowAdjustmentDialog(false);
+      fetchSummary();
+    } catch (e) {
+      toast.error("Update failed");
+    }
+  };
   const [users, setUsers] = useState([]);
   const [selectedUserId, setSelectedUserId] = useState('');
+
   const [selectedMonth, setSelectedMonth] = useState(() => {
     const today = getServerDate ? getServerDate() : new Date().toISOString().split('T')[0];
     return today.slice(0, 7);
@@ -44,23 +135,23 @@ const CeoAttendanceSummary = () => {
       fetchUsers();
     }
   }, [canViewSummary, selectedUserId]);
-
+  const fetchSummary = async () => {
+    if (!selectedUserId || !selectedMonth) return;
+    try {
+      setLoadingSummary(true);
+      const res = await api.get('/api/attendance/ceo/summary', {
+        params: { user_id: selectedUserId, month: selectedMonth }
+      });
+      setSummary(res.data);
+    } catch (e) {
+      toast.error(e.response?.data?.detail || 'Failed to fetch attendance summary');
+      setSummary(null);
+    } finally {
+      setLoadingSummary(false);
+    }
+  };
   useEffect(() => {
-    const fetchSummary = async () => {
-      if (!selectedUserId || !selectedMonth) return;
-      try {
-        setLoadingSummary(true);
-        const res = await api.get('/api/attendance/ceo/summary', {
-          params: { user_id: selectedUserId, month: selectedMonth }
-        });
-        setSummary(res.data);
-      } catch (e) {
-        toast.error(e.response?.data?.detail || 'Failed to fetch attendance summary');
-        setSummary(null);
-      } finally {
-        setLoadingSummary(false);
-      }
-    };
+
 
     if (canViewSummary) {
       fetchSummary();
@@ -118,11 +209,10 @@ const CeoAttendanceSummary = () => {
                     <button
                       key={u.id}
                       onClick={() => setSelectedUserId(u.id)}
-                      className={`w-full text-left px-3 py-2 rounded-lg transition-colors ${
-                        active
-                          ? 'bg-blue-900 text-white'
-                          : 'text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700'
-                      }`}
+                      className={`w-full text-left px-3 py-2 rounded-lg transition-colors ${active
+                        ? 'bg-blue-900 text-white'
+                        : 'text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700'
+                        }`}
                       data-testid={`attendance-summary-user-${u.id}`}
                     >
                       <div className="font-medium truncate">{u.name}</div>
@@ -166,14 +256,15 @@ const CeoAttendanceSummary = () => {
                     <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Sessions</th>
                     <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Total</th>
                     <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Status</th>
+                    <th className="text-left p-4 text-sm font-semibold text-slate-900 dark:text-slate-100">Add Hours</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(summary?.days || []).map((d) => {
                     const hours = Number(d.total_hours || 0);
-                    const less = hours > 0 && hours < 9;
-                    const more = hours > 9;
-                    const equal = Math.abs(hours - 9) < 1e-6;
+                    const less = hours > 0 && hours < 8;
+                    const more = hours > 8;
+                    const equal = Math.abs(hours - 8) < 1e-6;
                     const totalClass = less
                       ? 'text-red-600 dark:text-red-400'
                       : equal
@@ -208,13 +299,24 @@ const CeoAttendanceSummary = () => {
                           {hours > 0 ? formatTimeHHMM(hours) : '00:00'}
                         </td>
                         <td className="p-4">
-                          <span className={`px-2 py-1 rounded-full text-xs font-medium ${
-                            d.status === 'present'
-                              ? 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300'
-                              : 'bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-300'
-                          }`}>
+                          <span className={`px-2 py-1 rounded-full text-xs font-medium ${d.status === 'present'
+                            ? 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-300'
+                            : 'bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-300'
+                            }`}>
                             {d.status}
                           </span>
+                        </td>
+                        {/* <td className="p-4">
+                       
+                       
+                        </td> */}
+                        <td className="p-4">
+                          <button
+                            onClick={() => openAdjustmentModal(d.date, d.total_hours)}
+                            className="text-blue-500 hover:text-blue-700 p-2"
+                          >
+                            <Pencil size={18} />
+                          </button>
                         </td>
                       </tr>
                     );
@@ -233,6 +335,117 @@ const CeoAttendanceSummary = () => {
           </div>
         </div>
       </div>
+
+      {/* <Dialog open={showAdjustmentDialog} onOpenChange={setShowAdjustmentDialog}>
+        <DialogContent className="sm:max-w-[425px]">
+          <DialogHeader>
+            <DialogTitle>Manual Hours Adjustment</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-4">
+            <div>
+              <Label>Hours for {selectedDate}</Label>
+              <div className="flex gap-2 my-4">
+                <Select value={h} onValueChange={setH}>
+                  <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
+                  <SelectContent>{[...Array(12).keys()].map(i => <SelectItem key={i + 1} value={String(i + 1).padStart(2, '0')}>{String(i + 1).padStart(2, '0')}</SelectItem>)}</SelectContent>
+                </Select>
+                <Select value={m} onValueChange={setM}>
+                  <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
+                  <SelectContent>{Array.from({ length: 60 }).map((_, i) => <SelectItem key={i} value={String(i).padStart(2, '0')}>{String(i).padStart(2, '0')}</SelectItem>)}</SelectContent>
+                </Select>
+                <Select value={ampm} onValueChange={setAmPm}>
+                  <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
+                  <SelectContent><SelectItem value="AM">AM</SelectItem><SelectItem value="PM">PM</SelectItem></SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div>
+              <Label>Reason</Label>
+              <Textarea
+                value={adjustmentReason}
+                onChange={(e) => setAdjustmentReason(e.target.value)}
+                placeholder="Explain the reason for this adjustment..."
+                rows={3}
+              />
+            </div>
+            <Button onClick={handleManualAdjustment} className="w-full">
+              Add Adjustment
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog> */}
+
+      <Dialog open={showAdjustmentDialog} onOpenChange={setShowAdjustmentDialog}>
+        <DialogContent className="sm:max-w-[425px]">
+          <DialogHeader>
+            <DialogTitle>Manual Attendance Adjustment</DialogTitle>
+          </DialogHeader>
+
+          {/* Tabs Component Shuru */}
+          <Tabs value={adjustmentType}
+            onValueChange={setAdjustmentType} defaultValue="check-in" className="w-full">
+            <TabsList className="grid w-full grid-cols-2 mb-4">
+              <TabsTrigger value="check-in">Check In</TabsTrigger>
+              <TabsTrigger value="check-out">Check Out</TabsTrigger>
+            </TabsList>
+
+            <div className="space-y-4 py-2">
+              <div>
+                <Label>Select Time for {selectedDate}</Label>
+                <div className="flex gap-2 my-4">
+                  <Select value={h} onValueChange={setH}>
+                    <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {[...Array(12).keys()].map(i => (
+                        <SelectItem key={i + 1} value={String(i + 1).padStart(2, '0')}>
+                          {String(i + 1).padStart(2, '0')}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+
+                  <Select value={m} onValueChange={setM}>
+                    <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {Array.from({ length: 60 }).map((_, i) => (
+                        <SelectItem key={i} value={String(i).padStart(2, '0')}>
+                          {String(i).padStart(2, '0')}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+
+                  <Select value={ampm} onValueChange={setAmPm}>
+                    <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="AM">AM</SelectItem>
+                      <SelectItem value="PM">PM</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div>
+                <Label>Reason</Label>
+                <Textarea
+                  value={adjustmentReason}
+                  onChange={(e) => setAdjustmentReason(e.target.value)}
+                  placeholder="Explain why this adjustment is needed..."
+                  rows={3}
+                  className="mt-2"
+                />
+              </div>
+
+              {/* Yahan aap tabs ki value ke hisaab se button ka text change kar sakte hain 
+          ya fir alag alag TabsContent use kar sakte hain 
+        */}
+              <Button onClick={handleManualAdjustment} className="w-full">
+                Save Adjustment
+              </Button>
+            </div>
+          </Tabs>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

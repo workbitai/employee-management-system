@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, HashRouter } from 'react-router-dom';
 import { useEffect } from 'react';
 import { Toaster } from 'sonner';
 import api from './api';
@@ -69,18 +69,34 @@ function AppContent() {
   );
 }
 
+// function App() {
+//   return (
+//     <ThemeProvider>
+//       <BrowserRouter basename={process.env.REACT_APP_BASE_PATH || '/employee/reporting'}>
+//         <AuthProvider>
+//           <WebSocketProvider>
+//             <AppContent />
+//           </WebSocketProvider>
+//         </AuthProvider>
+//       </BrowserRouter>
+//     </ThemeProvider>
+//   );
+// }
+
 function App() {
   return (
     <ThemeProvider>
-      <BrowserRouter basename={process.env.REACT_APP_BASE_PATH || '/employee/reporting'}>
+      {/* यहाँ हमने BrowserRouter को HashRouter से बदल दिया है 
+        और डेस्कटॉप के लिए basename की आवश्यकता नहीं है, इसलिए उसे हटा दिया है।
+      */}
+      <HashRouter>
         <AuthProvider>
           <WebSocketProvider>
             <AppContent />
           </WebSocketProvider>
         </AuthProvider>
-      </BrowserRouter>
+      </HashRouter>
     </ThemeProvider>
   );
 }
-
 export default App;

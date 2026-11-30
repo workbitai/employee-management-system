@@ -498,13 +498,13 @@ const BugsView = () => {
                     {selectedBug.screenshots.map((screenshot, idx) => (
                       <a
                         key={idx}
-                        href={`${process.env.REACT_APP_BACKEND_URL || 'https://bitai-backend.onrender.com'}/api/chat/files/${screenshot}`}
+                        href={`${process.env.REACT_APP_BACKEND_URL || 'https://bitai-backend-deet.onrender.com'}/api/chat/files/${screenshot}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="block border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden hover:shadow-lg transition-shadow"
                       >
                         <img
-                          src={`${process.env.REACT_APP_BACKEND_URL || 'https://bitai-backend.onrender.com'}/api/chat/files/${screenshot}`}
+                          src={`${process.env.REACT_APP_BACKEND_URL || 'https://bitai-backend-deet.onrender.com'}/api/chat/files/${screenshot}`}
                           alt={`Screenshot ${idx + 1}`}
                           className="w-full h-48 object-cover"
                         />
